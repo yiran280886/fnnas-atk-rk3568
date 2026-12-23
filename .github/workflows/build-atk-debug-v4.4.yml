@@ -1,0 +1,985 @@
+# =============================================================================
+# 单文件工作流：ATK-DLRK3568 飞牛「调试版 v4.4」固件（网口已通 + WiFi/BT + 外设补齐）
+#
+# 基线 = v4.1（真机验证过 eth0/eth1 双通的那版），在其上只加三步：
+#   * 外设补齐：SATA2 7pin / SDIO WiFi+BT 总线 / 风扇调速 / RTC / 扩展串口 / CAN / SPDIF / ADC 按键 / VPU
+#   * 用厂商源码（armbian/wifi-rtl8852bs）对着同版本内核头编 8852bs.ko
+#   * 把 ko 注入镜像根分区 /lib/modules/<ver>/updates/trim/rtl8852bs/ + modules-load.d
+#
+#   串口账号：atk / atk12345     （sudo -i 提权，NOPASSWD）
+#   串口账号：root / atk12345
+#   切换网口 dtb：登录后执行  atk-eth 2   （0=基线，1..5 变体，会自动重启）
+#                 atk-eth        看当前状态 + 网口/内核日志摘要
+#
+# 用法：仓库 Add file → Create new file →
+#       路径填 .github/workflows/build-atk-debug-v4.4.yml → 粘贴本文件 → Commit
+#       Actions → Build FnNAS ATK-DLRK3568 DEBUG v4.4 → Run workflow
+# =============================================================================
+name: Build FnNAS ATK-DLRK3568 DEBUG v4.4
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel:
+        description: "内核：6.18.y 自动取最新，或精确写 6.18.18"
+        required: true
+        default: "6.18.y"
+      size:
+        description: "分区 BOOT/ROOTFS MiB（首次启动自动扩到整盘）"
+        required: true
+        default: "512/4096"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      BOARD: atk-rk3568
+      UBOOT_TAG: v2027.01-rc5
+      DDR: rk3568_ddr_1560MHz_v1.26.bin
+      BL31: rk3568_bl31_v1.46.elf
+      BASE_IMG: https://github.com/ophub/fnnas/releases/download/fnnas_base_image/fnnas-official-arm64-image_rockchip_1253.img.xz
+    steps:
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
+            /opt/az /opt/Google /usr/lib/R /opt/microsoft /usr/local/.ghcup \
+            /opt/pipx_bin /imagegeneration || true
+          sudo docker image prune -af || true
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile || true
+          df -h /
+
+      - name: 取回 ophub/fnnas
+        run: git clone --depth 1 https://github.com/ophub/fnnas.git fnnas
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc-aarch64-linux-gnu device-tree-compiler bc bison flex libssl-dev swig \
+            python3-pyelftools uuid-runtime cpio rsync pigz xz-utils parted dosfstools \
+            btrfs-progs $(cat fnnas/make-fnnas/scripts/ubuntu2404-make-fnnas-depends)
+
+      # ---------------------------------------------------------------------
+      # 7 个 dtb：BASE 已按官方原理图修正 ETH1 的 PHY 地址(0x01)；
+      # v0 = 旧基线（地址 0/0，对照）；v1..v5 = 网口延时/复位/自动扫描变体
+      # ---------------------------------------------------------------------
+      - name: 生成并编译板级 dtb（修正版基线 + 6 个网口变体）
+        run: |
+          set -e
+          git clone --depth 1 --branch v6.18 --filter=blob:none --sparse \
+            https://github.com/torvalds/linux.git /tmp/lx
+          cd /tmp/lx && git sparse-checkout set arch/arm64/boot/dts/rockchip include/dt-bindings
+          python3 - /tmp/atkdtb <<'PY'
+          import io, os, re, subprocess, sys
+
+          RK = '/tmp/lx/arch/arm64/boot/dts/rockchip'
+          INC = '/tmp/lx/include'
+          OUT = sys.argv[1]
+          os.makedirs(OUT, exist_ok=True)
+
+          src = io.open(os.path.join(RK, 'rk3568-evb1-v10.dts'), encoding='utf-8').read()
+          s = src.replace('model = "Rockchip RK3568 EVB1 DDR4 V10 Board";',
+                          'model = "Alientek ATK-DLRK3568 Board";')
+          s = s.replace('compatible = "rockchip,rk3568-evb1-v10", "rockchip,rk3568";',
+                        'compatible = "rockchip,rk3568-atk-dlrk3568", "rockchip,rk3568";')
+          hdr = ('// SPDX-License-Identifier: (GPL-2.0+ OR MIT)\n'
+                 '/*\n'
+                 ' * Alientek ATK-DLRK3568 (ATK-CLRK3568F core board) - RK3568\n'
+                 ' * 由 rk3568-evb1-v10.dts 裁改：RK809-5 PMIC / 双千兆 RGMII / eMMC / TF\n'
+                 ' * 新增 M.2 NVMe(pcie3x2) 与 SATA(7pin) 节点，供 NAS 用途\n'
+                 ' */')
+          s = s.replace('// SPDX-License-Identifier: (GPL-2.0+ OR MIT)', hdr, 1)
+          s += ('\n/* ---- ATK-DLRK3568 板级新增 ---- */\n'
+                '&pcie30phy { status = "okay"; };\n'
+                '&pcie3x2   { status = "okay"; };   /* M.2 M-Key NVMe */\n')
+
+          # ------------------------------------------------------------------
+          # 外设补齐（依据 正点原子官方 rk3568-alientek.dtsi + 原理图 3.x）
+          # 内容与仓库根目录 board/dts/periph-atk.dtsi 逐字一致，
+          # 已用 linux v6.18 的 rockchip dts 树 + dtc 实编验证通过
+          # ------------------------------------------------------------------
+          s += r"""
+          /* ==================================================================
+           * ATK-DLRK3568 外设补齐（依据：正点原子官方 rk3568-alientek.dtsi + 原理图）
+           * 只启用主线 v6.18 确有驱动的外设；BSP 私有驱动（remotectl/ap3216c/
+           * sh3001/multicodecs/wlan-platdata 驱动本体）不进 DT，见 docs/外设清单.md
+           * ================================================================== */
+
+          /* ---- 1. SATA 7pin：改走 combphy2 -> sata2，把 combphy0 完整留给 USB3 蓝口 ---- */
+          &combphy2 {
+          	status = "okay";
+          };
+
+          &sata2 {
+          	status = "okay";
+          };
+
+          /* ---- 2. USB3.0 OTG(J10 蓝口) 固定 host ---- */
+          &usb_host0_xhci {
+          	dr_mode = "host";
+          	/delete-property/ extcon;
+          	status = "okay";
+          };
+
+          /* ---- 3. 板载 RTL8852BS：SDIO 上电时序 / WLAN / 蓝牙 ---- */
+          &{/} {
+          	sdio_pwrseq: sdio-pwrseq {
+          		compatible = "mmc-pwrseq-simple";
+          		clocks = <&rk809 1>;
+          		clock-names = "ext_clock";
+          		pinctrl-names = "default";
+          		pinctrl-0 = <&wifi_enable_h>;
+          		post-power-on-delay-ms = <200>;
+          		reset-gpios = <&gpio3 RK_PD5 GPIO_ACTIVE_LOW>;
+          	};
+
+          	wireless_wlan: wireless-wlan {
+          		compatible = "wlan-platdata";
+          		pinctrl-names = "default";
+          		pinctrl-0 = <&wifi_host_wake_irq>;
+          		wifi_chip_type = "rtl8852bs";
+          		WIFI,poweren_gpio = <&gpio3 RK_PD5 GPIO_ACTIVE_HIGH>;
+          		WIFI,host_wake_irq = <&gpio3 RK_PD4 GPIO_ACTIVE_HIGH>;
+          		status = "okay";
+          	};
+
+          	wireless_bluetooth: wireless-bluetooth {
+          		compatible = "bluetooth-platdata";
+          		bt_port = "/dev/ttyS8";
+          		clocks = <&rk809 1>;
+          		clock-names = "ext_clock";
+          		uart_rts_gpios = <&gpio2 RK_PB1 GPIO_ACTIVE_LOW>;
+          		pinctrl-names = "default", "rts_gpio";
+          		pinctrl-0 = <&uart8m0_rtsn>;
+          		pinctrl-1 = <&uart8_gpios>;
+          		BT,reset_gpio = <&gpio3 RK_PA0 GPIO_ACTIVE_HIGH>;
+          		BT,wake_gpio = <&gpio3 RK_PA2 GPIO_ACTIVE_HIGH>;
+          		BT,wake_host_irq = <&gpio0 RK_PB7 GPIO_ACTIVE_HIGH>;
+          		status = "okay";
+          	};
+          };
+
+          /* ---- 4. 风扇：PWM2 调速（热区联动见文末 &cpu_thermal） ---- */
+          &{/} {
+          	fan: pwm-fan {
+          		compatible = "pwm-fan";
+          		#cooling-cells = <2>;
+          		pwms = <&pwm2 0 50000 0>;
+          		cooling-levels = <0 50 100 150 200 255>;
+          	};
+          };
+
+          &pwm2 {
+          	status = "okay";
+          };
+
+          &cpu_thermal {
+          	trips {
+          		fan_trip0: fan-trip0 {
+          			temperature = <45000>;
+          			hysteresis = <5000>;
+          			type = "active";
+          		};
+
+          		fan_trip1: fan-trip1 {
+          			temperature = <60000>;
+          			hysteresis = <5000>;
+          			type = "active";
+          		};
+          	};
+
+          	cooling-maps {
+          		map_fan0 {
+          			trip = <&fan_trip0>;
+          			cooling-device = <&fan 1 3>;
+          		};
+
+          		map_fan1 {
+          			trip = <&fan_trip1>;
+          			cooling-device = <&fan 3 5>;
+          		};
+          	};
+          };
+
+          /* ---- 5. ADC 按键（saradc ch0，阈值逐字取自官方 dts） ---- */
+          &{/} {
+          	adc-keys {
+          		compatible = "adc-keys";
+          		io-channels = <&saradc 0>;
+          		io-channel-names = "buttons";
+          		keyup-threshold-microvolt = <1800000>;
+          		poll-interval = <100>;
+
+          		vol-up-key {
+          			label = "volume up";
+          			linux,code = <115>;	/* KEY_VOLUMEUP */
+          			press-threshold-microvolt = <17822>;
+          		};
+
+          		vol-down-key {
+          			label = "volume down";
+          			linux,code = <114>;	/* KEY_VOLUMEDOWN */
+          			press-threshold-microvolt = <415385>;
+          		};
+
+          		menu-key {
+          			label = "menu";
+          			linux,code = <139>;	/* KEY_MENU */
+          			press-threshold-microvolt = <805525>;
+          		};
+
+          		esc-key {
+          			label = "esc";
+          			linux,code = <1>;	/* KEY_ESC */
+          			press-threshold-microvolt = <1201993>;
+          		};
+          	};
+          };
+
+          /* ---- 6. 扩展串口：UART3/UART4（RS232/RS485），UART8 给蓝牙 ---- */
+          &uart3 {
+          	pinctrl-names = "default";
+          	pinctrl-0 = <&uart3m1_xfer>;
+          	status = "okay";
+          };
+
+          &uart4 {
+          	pinctrl-names = "default";
+          	pinctrl-0 = <&uart4m1_xfer>;
+          	status = "okay";
+          };
+
+          &uart8 {
+          	pinctrl-names = "default";
+          	pinctrl-0 = <&uart8m0_xfer &uart8m0_ctsn>;
+          	status = "okay";
+          };
+
+          /* ---- 7. CAN1（板载 CAN 收发器，官方用 m1 引脚组） ---- */
+          &can1 {
+          	assigned-clocks = <&cru CLK_CAN1>;
+          	assigned-clock-rates = <150000000>;
+          	pinctrl-names = "default";
+          	pinctrl-0 = <&can1m1_pins>;
+          	status = "okay";
+          };
+
+          /* ---- 8. I2C5：PCF8563 RTC（板载纽扣电池座，NAS 保时用） ---- */
+          &i2c5 {
+          	status = "okay";
+
+          	rtc@51 {
+          		compatible = "nxp,pcf8563";
+          		reg = <0x51>;
+          		interrupt-parent = <&gpio0>;
+          		interrupts = <RK_PD3 IRQ_TYPE_LEVEL_LOW>;
+          	};
+          };
+
+          /* ---- 9. SPDIF 输出（官方 spdif_8ch 对应主线的 spdif 节点） ---- */
+          &spdif {
+          	status = "okay";
+          	pinctrl-names = "default";
+          	pinctrl-0 = <&spdifm1_tx>;
+          };
+
+          &{/} {
+          	spdif_dit: spdif-dit {
+          		compatible = "linux,spdif-dit";
+          		#sound-dai-cells = <0>;
+          	};
+
+          	spdif-sound {
+          		compatible = "simple-audio-card";
+          		simple-audio-card,name = "SPDIF";
+
+          		simple-audio-card,cpu {
+          			sound-dai = <&spdif>;
+          		};
+
+          		simple-audio-card,codec {
+          			sound-dai = <&spdif_dit>;
+          		};
+          	};
+          };
+
+          /* ---- 10. 音频：I2S1 四线引脚组 + 耳机插拔检测（官方 GPIO1_A4） ---- */
+          &i2s1_8ch {
+          	pinctrl-names = "default";
+          	pinctrl-0 = <&i2s1m0_sclktx &i2s1m0_lrcktx &i2s1m0_sdi0 &i2s1m0_sdo0>;
+          	status = "okay";
+          };
+
+          &rk809 {
+          	codec {
+          		rockchip,hp-det-gpios = <&gpio1 RK_PA4 GPIO_ACTIVE_LOW>;
+          		pinctrl-names = "default";
+          		pinctrl-0 = <&hp_det>;
+          	};
+          };
+
+          /* ---- 11. SDIO WiFi 总线（sdmmc2 m0，官方参数） ---- */
+          &sdmmc2 {
+          	max-frequency = <150000000>;
+          	no-sd;
+          	no-mmc;
+          	bus-width = <4>;
+          	disable-wp;
+          	cap-sd-highspeed;
+          	cap-sdio-irq;
+          	keep-power-in-suspend;
+          	mmc-pwrseq = <&sdio_pwrseq>;
+          	non-removable;
+          	pinctrl-names = "default";
+          	pinctrl-0 = <&sdmmc2m0_bus4 &sdmmc2m0_cmd &sdmmc2m0_clk>;
+          	sd-uhs-sdr104;
+          	status = "okay";
+          };
+
+          /* ---- 12. 引脚组 ---- */
+          &pinctrl {
+          	wireless-wlan {
+          		wifi_enable_h: wifi-enable-h {
+          			rockchip,pins = <3 RK_PD5 RK_FUNC_GPIO &pcfg_pull_none>;
+          		};
+
+          		wifi_host_wake_irq: wifi-host-wake-irq {
+          			rockchip,pins = <3 RK_PD4 RK_FUNC_GPIO &pcfg_pull_down>;
+          		};
+          	};
+
+          	wireless-bluetooth {
+          		uart8_gpios: uart8-gpios {
+          			rockchip,pins = <2 RK_PB1 RK_FUNC_GPIO &pcfg_pull_none>;
+          		};
+          	};
+
+          	headphone {
+          		hp_det: hp-det {
+          			rockchip,pins = <1 RK_PA4 RK_FUNC_GPIO &pcfg_pull_up>;
+          		};
+          	};
+          };
+
+          /* ---- 13. VPU/编码器显式拉起（硬解/硬编，ffmpeg 用） ---- */
+          &vpu {
+          	status = "okay";
+          };
+
+          &vdpu_mmu {
+          	status = "okay";
+          };
+
+          &vepu {
+          	status = "okay";
+          };
+
+          &vepu_mmu {
+          	status = "okay";
+          };
+          """
+
+          # 三个 A 口 + 蓝口 5V 常开（官方 dtsi 是 always-on + boot-on）
+          assert s.count('regulator-name = "vcc5v0_usb_host";') == 1, 'vcc5v0_usb_host not found'
+          s = s.replace('\t\tregulator-name = "vcc5v0_usb_host";',
+                        '\t\tregulator-name = "vcc5v0_usb_host";\n'
+                        '\t\tregulator-always-on;\n'
+                        '\t\tregulator-boot-on;')
+
+          assert 'phy-mode = "rgmii-id";' in s, 'rgmii-id anchor missing'
+
+          def block_edit(text, header, fn):
+              lines = text.split('\n')
+              start = next(i for i, l in enumerate(lines) if l.strip() == header)
+              depth, end = 0, start
+              for i in range(start, len(lines)):
+                  depth += lines[i].count('{') - lines[i].count('}')
+                  if depth == 0 and i > start:
+                      end = i
+                      break
+              lines[start:end + 1] = fn('\n'.join(lines[start:end + 1])).split('\n')
+              return '\n'.join(lines)
+
+          # ------------------------------------------------------------------
+          # 以正点原子官方 dts(atk-dlrk3568.dts) 为准，整块重写网口的四个节点：
+          #   1) 复位放在 gmac 节点，用 snps,reset-gpio（rk_gmac-dwmac 认这个，
+          #      在扫 MDIO 之前就把 PHY 放出复位；写在 phy 子节点里永远轮不到执行）
+          #   2) phy-mode = "rgmii"，TX/RX 延时由 MAC 侧给（官方值 0x3c/0x2f、0x4f/0x26）
+          #   3) mdio0/mdio1 的 PHY 都挂地址 0（两条独立总线，不冲突）
+          #   4) 补齐 assigned-clocks，把 SCLK_GMACx 定到 125M（官方 dts 有，我们之前漏了）
+          # ------------------------------------------------------------------
+          CRUH = os.path.join(INC, 'dt-bindings/clock/rk3568-cru.h')
+          CRU = io.open(CRUH, encoding='utf-8').read() if os.path.exists(CRUH) else ''
+          HAS_SPEED = ('SCLK_GMAC0_RGMII_SPEED' in CRU and 'SCLK_GMAC1_RGMII_SPEED' in CRU)
+
+          def gmac_text(idx, mode, tx, rx, reset, handle):
+              if idx == 0:
+                  pins = ('&gmac0_miim &gmac0_tx_bus2 &gmac0_rx_bus2 '
+                          '&gmac0_rgmii_clk &gmac0_rgmii_bus')
+              else:
+                  pins = ('&gmac1m1_miim &gmac1m1_tx_bus2 &gmac1m1_rx_bus2 '
+                          '&gmac1m1_rgmii_clk &gmac1m1_rgmii_bus')
+              out = ['&gmac%d {' % idx,
+                     '\tphy-mode = "%s";' % mode,
+                     '\tclock_in_out = "output";']
+              if reset:
+                  out += ['\tsnps,reset-gpio = <&gpio2 RK_PD%d GPIO_ACTIVE_LOW>;' % (3 if idx == 0 else 1),
+                          '\tsnps,reset-active-low;',
+                          '\tsnps,reset-delays-us = <0 20000 100000>;']
+              if HAS_SPEED:
+                  out += ['\tassigned-clocks = <&cru SCLK_GMAC%d_RX_TX>, <&cru SCLK_GMAC%d>;' % (idx, idx),
+                          '\tassigned-clock-parents = <&cru SCLK_GMAC%d_RGMII_SPEED>;' % idx,
+                          '\tassigned-clock-rates = <0>, <125000000>;']
+              out += ['\tpinctrl-names = "default";',
+                      '\tpinctrl-0 = <%s>;' % pins,
+                      '\ttx_delay = <0x%02x>;' % tx,
+                      '\trx_delay = <0x%02x>;' % rx]
+              if handle:
+                  out.append('\tphy-handle = <&rgmii_phy%d>;' % idx)
+              out += ['\tstatus = "okay";', '};']
+              return '\n'.join(out)
+
+          def mdio_text(idx, addr):
+              return ('&mdio%d {\n'
+                      '\trgmii_phy%d: ethernet-phy@%d {\n'
+                      '\t\tcompatible = "ethernet-phy-ieee802.3-c22";\n'
+                      '\t\treg = <0x%x>;\n'
+                      '\t};\n'
+                      '};') % (idx, idx, addr, addr)
+
+          def build(mode, d0, d1, a1, reset=True, handle=True):
+              t = s
+              for idx, pair in ((0, d0), (1, d1)):
+                  t = block_edit(t, '&gmac%d {' % idx,
+                                 lambda b, i=idx, p=pair: gmac_text(i, mode, p[0], p[1], reset, handle))
+              t = block_edit(t, '&mdio0 {', lambda b: mdio_text(0, 0))
+              t = block_edit(t, '&mdio1 {', lambda b: mdio_text(1, a1))
+              assert '<&&' not in t, 'pinctrl 拼接出现 <&& ，说明 & 加重复了'
+              return t
+
+          targets = [
+              ('rk3568-atk-dlrk3568', build('rgmii', (0x3c, 0x2f), (0x4f, 0x26), 0), 'rgmii', (0, 0), '默认=官方 dts 原样（snps 复位 + rgmii + MAC 侧延时 + PHY 地址 0/0）'),
+              ('rk3568-atk-v0',       build('rgmii', (0x3c, 0x2f), (0x4f, 0x26), 1), 'rgmii', (0, 1), 'v0：ETH1 的 PHY 地址按原理图试 0x1'),
+              ('rk3568-atk-v1',       build('rgmii-id', (0x00, 0x00), (0x00, 0x00), 0), 'rgmii-id', (0, 0), 'v1：rgmii-id，MAC 侧不加延时（让 PHY 加）'),
+              ('rk3568-atk-v2',       build('rgmii-rxid', (0x3c, 0x00), (0x4f, 0x00), 0), 'rgmii-rxid', (0, 0), 'v2：MAC 只加 TX 延时，RX 交给 PHY'),
+              ('rk3568-atk-v3',       build('rgmii-txid', (0x00, 0x2f), (0x00, 0x26), 0), 'rgmii-txid', (0, 0), 'v3：MAC 只加 RX 延时，TX 交给 PHY'),
+              ('rk3568-atk-v4',       build('rgmii', (0x3c, 0x2f), (0x4f, 0x26), 0, reset=False), 'rgmii', (0, 0), 'v4：去掉 snps 复位（对照，验证复位是否必要）'),
+              ('rk3568-atk-v5',       build('rgmii', (0x3c, 0x2f), (0x4f, 0x26), 0, handle=False), 'rgmii', (0, 0), 'v5：不写 phy-handle，让内核在总线上自选'),
+          ]
+
+          def phy_addr_of(back, mac):
+              i = back.find('ethernet@' + mac + ' {')
+              if i < 0:
+                  return -1
+              seg = back[i:i + 3000]
+              j = seg.find('mdio {')
+              m = re.search(r'reg = <0x([0-9a-f]+)>;', seg[j:])
+              return int(m.group(1), 16) if m else -1
+
+          for name, text, mode, addr, note in targets:
+              dts = os.path.join(OUT, name + '.dts')
+              io.open(dts, 'w', encoding='utf-8').write(text)
+              pre = os.path.join(OUT, name + '.pre.dts')
+              subprocess.check_call(['cpp', '-nostdinc', '-I' + INC, '-I' + RK, '-undef',
+                                     '-D__DTS__', '-x', 'assembler-with-cpp', dts, '-o', pre])
+              dtb = os.path.join(OUT, name + '.dtb')
+              r = subprocess.run(['dtc', '-I', 'dts', '-O', 'dtb', '-o', dtb, pre],
+                                 capture_output=True, text=True)
+              if r.returncode != 0:
+                  print('FAIL ' + name + ' ' + r.stderr[-800:])
+                  sys.exit(1)
+              back = subprocess.run(['dtc', '-I', 'dtb', '-O', 'dts', dtb],
+                                    capture_output=True, text=True).stdout
+              got = sorted(set(re.findall(r'phy-mode = "([^"]+)";', back)))
+              assert got == [mode], (name, got)
+              a0 = phy_addr_of(back, 'fe2a0000')   # gmac0 = ETH0
+              a1 = phy_addr_of(back, 'fe010000')   # gmac1 = ETH1
+              assert (a0, a1) == addr, (name, a0, a1)
+              print('OK %-22s %6d B  phy-mode=%-10s ETH0=0x%02x ETH1=0x%02x  %s'
+                    % (name + '.dtb', os.path.getsize(dtb), ','.join(got),
+                       a0, a1, note))
+          print('ALL DTB OK')
+          PY
+          ls -l /tmp/atkdtb/*.dtb
+
+      - name: 编译 Rockchip 通用 u-boot
+        run: |
+          set -eo pipefail
+          git clone --depth 1 --branch "$UBOOT_TAG" https://github.com/u-boot/u-boot.git /tmp/uboot
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/rockchip-linux/rkbin.git /tmp/rkbin
+          cd /tmp/rkbin && git sparse-checkout set bin/rk35
+          cd /tmp/uboot
+          export ARCH=arm CROSS_COMPILE=aarch64-linux-gnu-
+          make generic-rk3568_defconfig > /dev/null
+          make -j"$(nproc)" ROCKCHIP_TPL="/tmp/rkbin/bin/rk35/$DDR" BL31="/tmp/rkbin/bin/rk35/$BL31" 2>&1 | tail -3
+          ls -l u-boot-rockchip.bin idbloader.img u-boot.itb
+          sha256sum u-boot-rockchip.bin
+
+      # ---------------------------------------------------------------------
+      # 给 ophub 打板级补丁：设备行 / u-boot / dtb 变体 / 调试 root
+      # ---------------------------------------------------------------------
+      - name: 给 ophub 打板级补丁（含 dtb 变体与调试账号）
+        run: |
+          set -e
+          cd fnnas
+          CONF=make-fnnas/fnnas-files/common-files/etc/model_database.conf
+          grep -q "atk-rk3568" "$CONF" || cat >> "$CONF" <<'EOF'
+          # 正点原子 ATK-DLRK3568（ATK-CLRK3568F 核心板）
+          r237    :ATK-DLRK3568                                  :rk3568   :rk3568-atk-dlrk3568.dtb                  :NA                           :NA                                  :u-boot-rockchip.bin             :2/4GB-LPDDR4,32/64G-eMMC,TF,SATA,M.2-NVMe,2x1Gb-Nic :rockchip/all :rockchip :rk3568 :armbianEnv.txt :${{ github.actor }} :atk-rk3568 :yes
+          EOF
+          mkdir -p make-fnnas/u-boot/rockchip/atk-rk3568
+          cp -f /tmp/uboot/u-boot-rockchip.bin make-fnnas/u-boot/rockchip/atk-rk3568/
+          cp -f /tmp/atkdtb/*.dtb .
+          ls -l rk3568-atk-*.dtb
+
+          # 1) 调试账号脚本
+          cat > atk-debug-root.sh <<'EOS'
+          #!/bin/bash
+          # 被 renas 调用：ATK_OVERLAY=<dir> bash atk-debug-root.sh <tag_rootfs>
+          set -e
+          R="$1"
+          OV="${ATK_OVERLAY:?ATK_OVERLAY not set}"
+          [ -d "$R/etc" ] || { echo "rootfs staging has no /etc: $R"; exit 1; }
+          cp -a "$OV/." "$R/"
+          HASH="$(openssl passwd -6 'atk12345')"
+          python3 - "$R" "$HASH" <<'PY'
+          import os, sys
+          root, h = sys.argv[1], sys.argv[2]
+          def rd(p):
+              return open(p, encoding='utf-8', errors='surrogateescape').read().splitlines()
+          def wr(p, lines):
+              open(p, 'w', encoding='utf-8', errors='surrogateescape').write('\n'.join(lines) + '\n')
+          sh = os.path.join(root, 'etc/shadow')
+          pw = os.path.join(root, 'etc/passwd')
+          gr = os.path.join(root, 'etc/group')
+          out = []
+          for l in rd(sh):
+              f = l.split(':')
+              if f[0] == 'root':
+                  f[1] = h
+                  l = ':'.join(f)
+              out.append(l)
+          wr(sh, out)
+          pw2 = []
+          for l in rd(pw):
+              f = l.split(':')
+              if f[0] == 'root' and len(f) >= 7 and f[6] not in ('/bin/bash', '/bin/sh'):
+                  f[6] = '/bin/bash'
+                  l = ':'.join(f)
+              pw2.append(l)
+          wr(pw, pw2)
+          names = {x.split(':')[0] for x in rd(pw)}
+          gid = 27
+          for l in rd(gr):
+              f = l.split(':')
+              if f[0] == 'sudo':
+                  gid = int(f[2])
+          if 'atk' not in names:
+              used = {int(x.split(':')[2]) for x in rd(pw) if len(x.split(':')) >= 7}
+              uid = 1500
+              while uid in used:
+                  uid += 1
+              wr(pw, rd(pw) + ['atk:x:%d:%d:ATK Debug:/home/atk:/bin/bash' % (uid, gid)])
+              wr(gr, [(l + ',atk') if l.startswith('sudo:') else l for l in rd(gr)])
+              wr(sh, rd(sh) + ['atk:%s:19000:0:99999:7:::' % h])
+          os.makedirs(os.path.join(root, 'home/atk'), exist_ok=True)
+          sdir = os.path.join(root, 'etc/sudoers.d')
+          os.makedirs(sdir, exist_ok=True)
+          p = os.path.join(sdir, '99-atk')
+          open(p, 'w').write('atk ALL=(ALL) NOPASSWD:ALL\n')
+          os.chmod(p, 0o440)
+          st = os.path.join(root, 'etc/securetty')
+          if os.path.exists(st):
+              toks = open(st).read().split()
+              add = [x for x in ('ttyS0', 'ttyS2', 'ttyAMA0', 'ttyFIQ0') if x not in toks]
+              if add:
+                  open(st, 'a').write('\n' + '\n'.join(add) + '\n')
+          ss = os.path.join(root, 'etc/ssh/sshd_config')
+          if os.path.exists(ss):
+              open(ss, 'a').write('\n# atk debug\nPermitRootLogin yes\nPasswordAuthentication yes\n')
+          print('atk debug root injected: root + atk password enabled')
+          PY
+          {
+            echo "ATK-DLRK3568 debug build"
+            echo "login: atk / atk12345   (sudo -i  or  su -)"
+            echo "login: root / atk12345"
+            echo "switch eth dtb: atk-eth base (PHY 地址已修) | atk-eth 0 (旧基线) | atk-eth 1..5"
+          } > "$R/etc/atk-debug-build"
+          chmod 644 "$R/etc/atk-debug-build"
+          EOS
+          chmod 755 atk-debug-root.sh
+
+          # 2) 网口 dtb 切换脚本（装进 /usr/local/bin/atk-eth）
+          mkdir -p atk-overlay/usr/local/bin
+          cat > atk-overlay/usr/local/bin/atk-eth <<'EOS'
+          #!/bin/sh
+          # atk-eth - ATK-DLRK3568 network dtb variant switcher / diagnostics
+          CONF_FILES="/boot/extlinux/extlinux.conf /boot/extlinux/extlinux.conf.bak /boot/armbianEnv.txt /boot/fnEnv.txt /boot/uEnv.txt"
+          bootdir() {
+              for c in $CONF_FILES; do [ -f "$c" ] && { echo /boot; return; }; done
+              mkdir -p /mnt/atk 2>/dev/null
+              for d in /dev/mmcblk0p1 /dev/mmcblk1p1 /dev/sda1 /dev/nvme0n1p1; do
+                  [ -b "$d" ] || continue
+                  mount -o rw "$d" /mnt/atk 2>/dev/null || mount "$d" /mnt/atk 2>/dev/null || continue
+                  for c in /mnt/atk/extlinux/extlinux.conf /mnt/atk/armbianEnv.txt /mnt/atk/fnEnv.txt; do
+                      [ -f "$c" ] && { echo /mnt/atk; return; }
+                  done
+                  umount /mnt/atk 2>/dev/null
+              done
+              echo ""
+          }
+          show() {
+              B="$1"
+              echo "== current dtb reference =="
+              grep -hE '(^|/)[0-9a-z-]+\.dtb' "$B"/extlinux/extlinux.conf "$B"/extlinux/extlinux.conf.bak "$B"/armbianEnv.txt "$B"/fnEnv.txt 2>/dev/null | sed 's/^/  /'
+              echo
+              echo "== variants in dtb/rockchip =="
+              ls -l "$B"/dtb/rockchip/rk3568-atk*.dtb 2>/dev/null | awk '{print "  "$5"  "$9}'
+              echo
+              echo "== netdev =="
+              ip -br link 2>/dev/null | sed 's/^/  /'
+              ip -br addr 2>/dev/null | sed 's/^/  /'
+              for n in /sys/class/net/eth*; do
+                  [ -e "$n" ] || continue
+                  echo "  $(basename "$n"): oper=$(cat "$n/operstate" 2>/dev/null) carrier=$(cat "$n/carrier" 2>/dev/null) speed=$(cat "$n/speed" 2>/dev/null)"
+              done
+              echo
+              echo "== kernel log (tail) =="
+              dmesg 2>/dev/null | grep -iE 'stmmac|dwmac|motorcomm|yt85|PHY\[|eth[0-9]|rgmii' | tail -n 25 | sed 's/^/  /'
+          }
+          case "${1:-show}" in
+            show|"") B=$(bootdir); [ -n "$B" ] || { echo "BOOT partition not found"; exit 1; }; show "$B" ;;
+            log) dmesg 2>/dev/null | grep -iE 'stmmac|dwmac|motorcomm|yt85|PHY\[|eth[0-9]|rgmii|mdio' ;;
+            0|1|2|3|4|5|base)
+              N="$1"; MODE="${2:-reboot}"
+              B=$(bootdir); [ -n "$B" ] || { echo "BOOT partition not found"; exit 1; }
+              if [ "$N" = "base" ]; then
+                  SRC="$B/dtb/rockchip/rk3568-atk-base.dtb"
+                  NAME="rk3568-atk-dlrk3568.dtb"
+              else
+                  SRC="$B/dtb/rockchip/rk3568-atk-v$N.dtb"
+                  NAME="rk3568-atk-v$N.dtb"
+              fi
+              [ -f "$SRC" ] || SRC="$B/dtb/rockchip/atk-v$N.dtb"
+              [ -f "$SRC" ] || { echo "missing variant $NAME"; exit 1; }
+              for f in $CONF_FILES "$B"/extlinux/extlinux.conf "$B"/extlinux/extlinux.conf.bak "$B"/armbianEnv.txt "$B"/fnEnv.txt "$B"/uEnv.txt; do
+                  [ -f "$f" ] || continue
+                  sed -i "s|rk3568-atk[0-9a-z_-]*\.dtb|$NAME|g" "$f"
+              done
+              cp -f "$SRC" "$B/dtb/rockchip/rk3568-atk-dlrk3568.dtb" 2>/dev/null
+              sync
+              echo "switched to $N (from $SRC)"
+              grep -h 'dtb' "$B"/extlinux/extlinux.conf "$B"/armbianEnv.txt "$B"/fnEnv.txt 2>/dev/null | sed 's/^/  /'
+              [ "$MODE" = "keep" ] && { echo "not rebooting (keep)"; exit 0; }
+              echo "rebooting in 5s ..."
+              sleep 5
+              reboot
+              ;;
+            *) echo "usage: atk-eth [show|log|base|0-5] [keep]" ;;
+          esac
+          EOS
+          chmod 755 atk-overlay/usr/local/bin/atk-eth
+
+          # 3) 给 renas 插桩
+          python3 - <<'PY'
+          import io
+          p = 'renas'
+          s = io.open(p, encoding='utf-8').read()
+          a = 'tar --no-same-owner -mxzf "${kernel_dtb}" -C "${tag_bootfs}/dtb/${PLATFORM}" || error_msg "Failed to extract DTB files."'
+          if 'atk-rk3568 dtb injection' not in s:
+              assert a in s, 'dtb anchor not found'
+              inj = ('\n    # >>> atk-rk3568 dtb injection >>>\n'
+                     '    cp -f "${current_path}/rk3568-atk-dlrk3568.dtb" "${tag_bootfs}/dtb/${PLATFORM}/rk3568-atk-dlrk3568.dtb" || error_msg "Failed to inject ATK dtb."\n'
+                     '    cp -f "${current_path}"/rk3568-atk-v[0-5].dtb "${tag_bootfs}/dtb/${PLATFORM}/" || error_msg "Failed to inject ATK dtb variants."\n'
+                     '    cp -f "${current_path}/rk3568-atk-dlrk3568.dtb" "${tag_bootfs}/dtb/${PLATFORM}/rk3568-atk-base.dtb" || error_msg "Failed to inject ATK dtb base copy."\n'
+                     '    echo "[ ATK ] dtb injected: $(ls "${tag_bootfs}/dtb/${PLATFORM}"/rk3568-atk-*.dtb | wc -l) files"\n'
+                     '    # <<< atk-rk3568 dtb injection <<<')
+              s = s.replace(a, a + inj, 1)
+          g = 'if [[ -n "${uboot_num}" && "${uboot_num}" -le "5" ]]; then'
+          gn = 'if [[ -n "${uboot_num}" && "${uboot_num}" -le "5" && ! -d "${uboot_path}/rockchip/atk-rk3568" ]]; then'
+          if gn not in s:
+              s = s.replace(g, gn, 1)
+          r = '    process_msg "(6/7) Refactoring ROOTFS files."'
+          if 'atk-rk3568 debug root' not in s:
+              assert r in s, 'rootfs anchor not found'
+              rin = ('\n    # >>> atk-rk3568 debug root >>>\n'
+                     '    ATK_OVERLAY="${current_path}/atk-overlay" bash "${current_path}/atk-debug-root.sh" "${tag_rootfs}" || error_msg "Failed to inject ATK debug root."\n'
+                     '    # <<< atk-rk3568 debug root <<<')
+              s = s.replace(r, r + rin, 1)
+          io.open(p, 'w', encoding='utf-8').write(s)
+          print('renas patched')
+          PY
+          bash -n renas
+          bash -n atk-debug-root.sh
+          sh -n atk-overlay/usr/local/bin/atk-eth
+          grep -n "atk-rk3568" renas | head -6
+
+      - name: 下载并解压官方 arm64 飞牛镜像
+        run: |
+          set -eo pipefail
+          mkdir -p fnnas/fnnas-arm64
+          curl -fL --retry 5 --retry-delay 5 -o /tmp/base.img.xz "$BASE_IMG"
+          ls -lh /tmp/base.img.xz
+          xz -d /tmp/base.img.xz
+          mv /tmp/base.img "fnnas/fnnas-arm64/$(basename "$BASE_IMG" .xz)"
+          ls -lh fnnas/fnnas-arm64
+          df -h /
+
+      - name: 编译 RTL8852BS SDIO 驱动（厂商源码）
+        continue-on-error: true
+        run: |
+          set -eo pipefail
+          sudo apt-get install -y --no-install-recommends libelf-dev > /dev/null
+          KV="${{ inputs.kernel }}"
+          if [[ "$KV" == *".y" ]]; then
+            # 跟着 renas 的“取最新”走：从 kernel_fnnas 资产列表里取同系列最新版本
+            PREFIX="${KV%.y}."
+            for i in 1 2 3; do
+              J="$(curl -fsSL -H 'User-Agent: atk-build' \
+                     https://api.github.com/repos/ophub/fnnas/releases/tags/kernel_fnnas || true)"
+              V="$(printf '%s' "$J" | tr ',' '\n' \
+                     | grep -o "[0-9]\+\.[0-9]\+\.[0-9]\+-rockchip\.tar\.gz" \
+                     | sed 's/-rockchip.tar.gz//' | grep "^${PREFIX}" | sort -V | tail -n1)"
+              [ -n "$V" ] && break
+              sleep 5
+            done
+            KV="${V:-6.18.18}"
+            echo "内核系列 ${{ inputs.kernel }} → 取最新 ${KV}"
+          fi
+          mkdir -p /tmp/rtl8852bs
+          # 1) 内核头（Module.symvers / autoconf.h / kernel.release，保证 vermagic 对齐）
+          URL="https://github.com/ophub/fnnas/releases/download/kernel_fnnas/${KV}-rockchip.tar.gz"
+          for p in "https://gh-proxy.com/" "https://v4.gh-proxy.org/" ""; do
+            echo "== try ${p}${URL}"
+            if curl -fL --retry 3 --connect-timeout 20 -o /tmp/k.tgz "${p}${URL}"; then break; fi
+          done
+          tar -xzf /tmp/k.tgz -C /tmp
+          mkdir -p /tmp/ksrc
+          tar -xzf "/tmp/${KV}-rockchip/header-rockchip-${KV}-trim.tar.gz" -C /tmp/ksrc
+          cat /tmp/ksrc/include/config/kernel.release
+          test -s /tmp/ksrc/Module.symvers
+          # 2) host 工具：头包自带的是 arm64 ELF，必须用同版本源码重编 x86_64 版
+          for p in "https://gh-proxy.com/" "https://v4.gh-proxy.org/" ""; do
+            if git clone --depth 1 --branch v6.18 "${p}https://github.com/torvalds/linux.git" /tmp/lxw; then break; fi
+            rm -rf /tmp/lxw
+          done
+          make -C /tmp/lxw ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig > /dev/null
+          make -C /tmp/lxw ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" modules_prepare > /tmp/hosttools.log 2>&1 \
+            || { tail -40 /tmp/hosttools.log; exit 1; }
+          rsync -a --delete /tmp/lxw/scripts/ /tmp/ksrc/scripts/
+          file /tmp/ksrc/scripts/basic/fixdep /tmp/ksrc/scripts/mod/modpost
+          cp -f /tmp/ksrc/include/config/auto.conf /tmp/ksrc/.config
+          sleep 1
+          touch /tmp/ksrc/include/config/auto.conf /tmp/ksrc/include/generated/autoconf.h
+          # 3) 厂商驱动
+          for p in "https://gh-proxy.com/" "https://v4.gh-proxy.org/" ""; do
+            if git clone --depth 1 "${p}https://github.com/armbian/wifi-rtl8852bs.git" /tmp/drv; then break; fi
+            rm -rf /tmp/drv
+          done
+          cd /tmp/drv
+          sed -i 's/^CONFIG_RTW_DEBUG.*/CONFIG_RTW_DEBUG = n/' Makefile || true
+          make -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            KSRC=/tmp/ksrc KVER="$(cat /tmp/ksrc/include/config/kernel.release)" \
+            MODULE_NAME=8852bs \
+            CONFIG_RTL8852BS=m CONFIG_SDIO_HCI=y CONFIG_RTKM=n \
+            CONFIG_PLATFORM_ARM_ROCKCHIP=y CONFIG_RTW_ANDROID=0 \
+            modules 2>&1 | tail -20
+          ls -l 8852bs.ko
+          modinfo -F vermagic 8852bs.ko
+          cp -f 8852bs.ko /tmp/rtl8852bs/8852bs.ko
+
+      - name: 打包镜像
+        run: |
+          set -eo pipefail
+          cd fnnas
+          df -h /
+          sudo ./renas -b atk-rk3568 -k "${{ inputs.kernel }}" -s "${{ inputs.size }}" -n "${{ github.actor }}" 2>&1 | tee /tmp/build.log
+          cd "${GITHUB_WORKSPACE}"
+          grep -E "ATK|debug root injected" /tmp/build.log || true
+          IMG="$(find fnnas -name '*.img.gz' -type f | head -n 1)"
+          if [ -z "$IMG" ]; then
+            echo "::error::renas 未产出 .img.gz（完整日志见仓库 diag/last-build.log）"
+            tail -25 /tmp/build.log
+            exit 1
+          fi
+          echo "找到产物：$IMG"
+          ls -l "$IMG"
+          mkdir -p dist
+          sudo mv "$IMG" dist/
+          sudo chown -R "$(id -u):$(id -g)" dist
+          cd dist
+          ls -l
+          BYTES=$(stat -c %s *.img.gz)
+          echo "SIZE_BYTES=$BYTES"
+          sha256sum *.img.gz | tee sha256sums.txt
+          if [ "$BYTES" -ge 2000000000 ]; then
+            echo "::warning::体积超过 Release 单文件 2GB 限制，自动分卷"
+            split -b 1900m -d -a 2 *.img.gz part-
+            rm -f *.img.gz
+            echo "# 合并方法：cat part-* > 原镜像.img.gz  然后按上面的 sha256 校验" >> sha256sums.txt
+          fi
+          ls -l
+
+      - name: 注入 WiFi 驱动到镜像
+        continue-on-error: true
+        run: |
+          set -eo pipefail
+          KO=/tmp/rtl8852bs/8852bs.ko
+          if [ ! -f "$KO" ]; then
+            echo "::warning::没编出 8852bs.ko，跳过注入（镜像照常发布，WiFi 仍不可用）"
+            exit 0
+          fi
+          cd dist
+          if ! ls *.img.gz > /dev/null 2>&1 && ls part-* > /dev/null 2>&1; then
+            echo "检测到分卷，先合并"
+            cat part-* > merged.img.gz && rm -f part-* sha256sums.txt
+          fi
+          GZ="$(ls *.img.gz | head -n1)"
+          echo "目标镜像：$GZ（$(stat -c %s "$GZ") 字节）"
+          gunzip -c "$GZ" > /tmp/pack.img
+          sudo modprobe btrfs || true
+          LOOP="$(sudo losetup -Pf --show /tmp/pack.img)"
+          echo "loop = $LOOP"
+          sudo lsblk -o NAME,FSTYPE,SIZE "$LOOP" || true
+          sudo udevadm settle || true
+          sleep 1
+          if [ ! -b "${LOOP}p1" ]; then echo "分区节点没出来，partx 补一刀"; sudo partx -a "$LOOP" || true; sleep 2; fi
+          sudo ls -l "${LOOP}"* || true
+          echo "== blkid =="; sudo blkid "${LOOP}"* || true
+          MNT=/tmp/rootmnt
+          sudo mkdir -p "$MNT"
+          # 不依赖 lsblk 的 FSTYPE（CI 上常探测为空），按大小从大到小逐个真挂载试
+          ROOTPART=""
+          for p in $(sudo lsblk -lno NAME "$LOOP" | grep "^${LOOP##*/}p" | sort -r); do
+            echo "== 试挂 /dev/$p"
+            if sudo mount -o rw "/dev/$p" "$MNT" 2>/tmp/mount.err; then
+              if [ -d "$MNT/etc" ] && [ -d "$MNT/lib/modules" ]; then
+                ROOTPART="$p"; echo "   根分区 = /dev/$p"; break
+              fi
+              echo "   有文件系统但不是根（缺 /etc 或 /lib/modules），卸载继续"
+              sudo umount "$MNT" || true
+            else
+              echo "   挂载失败：$(cat /tmp/mount.err)"
+            fi
+          done
+          if [ -z "$ROOTPART" ]; then
+            echo "::error::没有可用的根分区，诊断见上面的 lsblk / blkid / 挂载报错"
+            sudo losetup -d "$LOOP" || true
+            exit 1
+          fi
+          KVER="$(ls "$MNT/lib/modules" | grep -v '\.c[0-9]' | head -n1)"
+          [ -n "$KVER" ] || KVER="$(ls -1t "$MNT/lib/modules" | head -n1)"
+          echo "镜像内内核：$KVER"
+          KO_VER="$(modinfo -F vermagic "$KO" 2>/dev/null | awk '{print $1}')"
+          echo "驱动 vermagic：$KO_VER"
+          [ "$KO_VER" = "$KVER" ] || echo "::warning::vermagic($KO_VER) 与镜像内核($KVER) 不一致，开机 modprobe 会失败"
+          sudo install -D -m 644 "$KO" "$MNT/lib/modules/$KVER/updates/trim/rtl8852bs/8852bs.ko"
+          echo "8852bs" | sudo tee "$MNT/etc/modules-load.d/rtl8852bs.conf" > /dev/null
+          sudo cp -a "$MNT/lib/modules/$KVER/modules.dep" /tmp/modules.dep.bak || true
+          if sudo depmod -b "$MNT" "$KVER"; then
+            echo "depmod OK"
+          else
+            echo "::warning::depmod 失败，恢复原来的 modules.dep"
+            sudo cp -a /tmp/modules.dep.bak "$MNT/lib/modules/$KVER/modules.dep"
+          fi
+          grep -c 8852bs "$MNT/lib/modules/$KVER/modules.dep" || true
+          grep -m1 8852bs "$MNT/lib/modules/$KVER/modules.alias" || true
+          sudo sync
+          sudo umount "$MNT"
+          sudo losetup -d "$LOOP"
+          if command -v pigz > /dev/null 2>&1; then Z=pigz; else Z=gzip; fi
+          echo "重压用：$Z -6"
+          "$Z" -6 -c /tmp/pack.img > "$GZ"
+          rm -f /tmp/pack.img
+          ls -l "$GZ"
+          sha256sum *.img.gz | tee sha256sums.txt
+          BYTES=$(stat -c %s *.img.gz)
+          if [ "$BYTES" -ge 2000000000 ]; then
+            echo "::warning::注入后超过 Release 单文件 2GB 限制，重新分卷"
+            split -b 1900m -d -a 2 *.img.gz part-
+            rm -f *.img.gz
+            echo "# 合并方法：cat part-* > 原镜像.img.gz  然后按上面的 sha256 校验" >> sha256sums.txt
+          fi
+          ls -l
+
+      - name: 发布到 Release（供 gh-proxy 加速下载）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fnnas-atk-debug-${{ github.run_number }}
+          name: FnNAS ATK-DLRK3568 DEBUG build ${{ github.run_number }}
+          body: |
+            内核：${{ inputs.kernel }}
+            分区：${{ inputs.size }}
+            板级：atk-rk3568（正点原子 ATK-DLRK3568 / ATK-CLRK3568F）
+
+            调试版说明：
+            * 串口登录  atk / atk12345   （sudo -i 提权，免密）
+            * 串口登录  root / atk12345
+            * 已内置 6 个网口 dtb：v0 基线、v1..v5 变体
+            * 登录后 `atk-eth` 看状态，`atk-eth 2` 切变体并重启
+
+            国内下载加速：在下面附件链接前加 https://gh-proxy.com/
+          files: |
+            dist/*
+          make_latest: true
+
+      - name: 输出下载地址
+        run: |
+          echo "## 下载（国内加速）" >> $GITHUB_STEP_SUMMARY
+          for f in dist/*; do
+            case "$f" in *sha256sums.txt) continue;; esac
+            n=$(basename "$f")
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "https://gh-proxy.com/https://github.com/${{ github.repository }}/releases/download/fnnas-atk-debug-${{ github.run_number }}/$n" >> $GITHUB_STEP_SUMMARY
+          done
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "校验值：" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          cat dist/sha256sums.txt >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - name: 回传构建日志（诊断用，失败也执行）
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          {
+            echo "== run =="; echo "run #${{ github.run_number }}  kernel=${{ inputs.kernel }}  size=${{ inputs.size }}"
+            echo "== date =="; date
+            echo "== df -h / =="; df -h /
+            echo "== ls fnnas/fnnas-arm64 =="; ls -lh fnnas/fnnas-arm64
+            echo "== dist =="; ls -l dist; du -sh dist 2>/dev/null
+            echo "== 任意 img.gz / 分卷 =="; find . -maxdepth 3 \( -name '*.img.gz' -o -name 'part-*' \) -type f -exec ls -l {} \;
+            echo "== losetup -a =="; losetup -a
+            echo "== renas 日志尾部 =="; tail -c 25000 /tmp/build.log
+          } > /tmp/diag.txt 2>&1
+          python3 - <<'PY'
+          import base64, json, os, urllib.request
+          repo = os.environ['GITHUB_REPOSITORY']
+          tok = os.environ['GH_TOKEN']
+          url = 'https://api.github.com/repos/' + repo + '/contents/diag/last-build.log'
+          content = base64.b64encode(open('/tmp/diag.txt', 'rb').read()).decode()
+          def call(method, payload=None):
+              req = urllib.request.Request(
+                  url, method=method, data=payload,
+                  headers={'Authorization': 'Bearer ' + tok,
+                           'Accept': 'application/vnd.github+json',
+                           'User-Agent': 'fnnas-diag'})
+              return json.loads(urllib.request.urlopen(req).read().decode())
+          try:
+              sha = call('GET').get('sha')
+          except Exception:
+              sha = None
+          data = {'message': 'diag: 回传最后一次构建日志', 'content': content, 'branch': 'main'}
+          if sha:
+              data['sha'] = sha
+          print('diag commit: ' + str(call('PUT', json.dumps(data).encode())['commit']['sha']))
+          PY
