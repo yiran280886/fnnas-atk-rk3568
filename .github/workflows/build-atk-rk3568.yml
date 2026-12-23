@@ -85,13 +85,158 @@ jobs:
                  '/*\n'
                  ' * Alientek ATK-DLRK3568 (ATK-CLRK3568F core board) - RK3568\n'
                  ' * 由 rk3568-evb1-v10.dts 裁改：RK809-5 PMIC / 双千兆 RGMII / eMMC / TF\n'
+                 ' * 网口四节点按正点原子官方 dts 重写（真机已验证 eth0/eth1 均 1G 通）\n'
                  ' * 新增 M.2 NVMe(pcie3x2) 与 SATA(7pin) 节点，供 NAS 用途\n'
                  ' */')
           s = s.replace('// SPDX-License-Identifier: (GPL-2.0+ OR MIT)', hdr, 1)
-          s += ('\n/* ---- ATK-DLRK3568 板级新增 ---- */\n'
-                '&pcie30phy { status = "okay"; };\n'
-                '&pcie3x2   { status = "okay"; };   /* M.2 M-Key NVMe，不通需补 reset-gpios */\n'
-                '&sata0     { status = "okay"; };   /* SATA 7pin，与 USB3.0 共用 combo PHY */\n')
+          # SATA 走 sata2/combphy2（官方 dts 就只开 sata2）。绝不能开 sata0：主线
+          # sata0 的 phys 是 <&combphy0 PHY_TYPE_SATA>，而 usb_host0_xhci（USB3.0 OTG，
+          # 即蓝色 J10 那个 A 口）的 phys 是 <&u2phy0_otg>, <&combphy0 PHY_TYPE_USB3>，
+          # 同一颗 combphy0 只能给一家，开 sata0 就把蓝口的 USB3 通道抢走了。
+          soc = ''
+          for fn in ('rk3568.dtsi', 'rk356x-base.dtsi', 'rk356x.dtsi'):
+              try:
+                  soc += io.open(f'{RK}/' + fn, encoding='utf-8').read()
+              except OSError:
+                  pass
+          extra = ['&pcie30phy { status = "okay"; };',
+                   '&pcie3x2   { status = "okay"; };   /* M.2 M-Key NVMe，不通需补 reset-gpios */']
+          if 'combphy2:' in soc:
+              extra.append('&combphy2  { status = "okay"; };')
+          if 'sata2:' in soc:
+              extra.append('&sata2     { status = "okay"; };   /* SATA 7pin，SATA2/combphy2 */')
+          print('[ATK] extra nodes =', len(extra), '| soc has sata2:', 'sata2:' in soc,
+                '| soc has combphy2:', 'combphy2:' in soc)
+          s += '\n/* ---- ATK-DLRK3568 板级新增 ---- */\n' + '\n'.join(extra) + '\n'
+
+          def block_edit(text, header, fn):
+              lines = text.split('\n')
+              start = next(i for i, l in enumerate(lines) if l.strip() == header)
+              depth, end = 0, start
+              for i in range(start, len(lines)):
+                  depth += lines[i].count('{') - lines[i].count('}')
+                  if depth == 0 and i > start:
+                      end = i
+                      break
+              lines[start:end + 1] = fn('\n'.join(lines[start:end + 1])).split('\n')
+              return '\n'.join(lines)
+
+          # 网口四节点：逐字对齐正点原子官方 dts（rk3568-alientek.dtsi）
+          # 复位挂在 gmac 节点 -> 驱动扫 MDIO 之前就把 PHY 放出复位；
+          # phy-mode=rgmii + MAC 侧 tx/rx 延时；两颗 PHY 各在自己总线的地址 0
+          def gmac_text(idx, mode, tx, rx):
+              if idx == 0:
+                  pins = ('&gmac0_miim\n'
+                          '\t\t     &gmac0_tx_bus2\n'
+                          '\t\t     &gmac0_rx_bus2\n'
+                          '\t\t     &gmac0_rgmii_clk\n'
+                          '\t\t     &gmac0_rgmii_bus')
+              else:
+                  pins = ('&gmac1m1_miim\n'
+                          '\t\t     &gmac1m1_tx_bus2\n'
+                          '\t\t     &gmac1m1_rx_bus2\n'
+                          '\t\t     &gmac1m1_rgmii_clk\n'
+                          '\t\t     &gmac1m1_rgmii_bus')
+              return ('&gmac%d {\n'
+                      '\tphy-mode = "%s";\n'
+                      '\tclock_in_out = "output";\n'
+                      '\n'
+                      '\tsnps,reset-gpio = <&gpio2 RK_PD%d GPIO_ACTIVE_LOW>;\n'
+                      '\tsnps,reset-active-low;\n'
+                      '\t/* Reset time is 20ms, 100ms for rtl8211f */\n'
+                      '\tsnps,reset-delays-us = <0 20000 100000>;\n'
+                      '\n'
+                      '\tassigned-clocks = <&cru SCLK_GMAC%d_RX_TX>, <&cru SCLK_GMAC%d>;\n'
+                      '\tassigned-clock-parents = <&cru SCLK_GMAC%d_RGMII_SPEED>, <&cru CLK_MAC%d_2TOP>;\n'
+                      '\tassigned-clock-rates = <0>, <125000000>;\n'
+                      '\n'
+                      '\tpinctrl-names = "default";\n'
+                      '\tpinctrl-0 = <%s>;\n'
+                      '\n'
+                      '\ttx_delay = <0x%02x>;\n'
+                      '\trx_delay = <0x%02x>;\n'
+                      '\n'
+                      '\tphy-handle = <&rgmii_phy%d>;\n'
+                      '\tstatus = "okay";\n'
+                      '};') % (idx, mode, 3 if idx == 0 else 1, idx, idx, idx, idx, pins, tx, rx, idx)
+
+          def mdio_text(idx, addr):
+              return ('&mdio%d {\n'
+                      '\trgmii_phy%d: phy@%d {\n'
+                      '\t\tcompatible = "ethernet-phy-ieee802.3-c22";\n'
+                      '\t\treg = <0x%x>;\n'
+                      '\t};\n'
+                      '};') % (idx, idx, addr, addr)
+
+          for idx, tx, rx in ((0, 0x3c, 0x2f), (1, 0x4f, 0x26)):
+              s = block_edit(s, '&gmac%d {' % idx,
+                             lambda b, i=idx, a=tx, c=rx: gmac_text(i, 'rgmii', a, c))
+          s = block_edit(s, '&mdio0 {', lambda b: mdio_text(0, 0))
+          s = block_edit(s, '&mdio1 {', lambda b: mdio_text(1, 0))
+          assert 'pinctrl-0 = <&gmac0_miim' in s, 'gmac0 pinctrl rewrite failed'
+          assert 'pinctrl-0 = <&gmac1m1_miim' in s, 'gmac1 pinctrl rewrite failed'
+
+          # 板载 WiFi：RTL8852BS（SDIO 接口）。依据官方板级 dts：SDIO 走 sdmmc2(m0)，
+          # 模组供电/复位是 GPIO3_D5，32.768k 由 RK809 供给。主线 rtw89 只有 PCI/USB 版、
+          # 没有 SDIO 驱动，所以这里只补总线与上电时序：刷机后若模组正常，会打印
+          # "mmc2: new SDIO card"，据此可判断硬件；驱动另议。
+          s += ('\n/* ---- 板载 RTL8852BS WiFi (SDIO) ---- */\n'
+                '&{/} {\n'
+                '\tsdio_pwrseq: sdio-pwrseq {\n'
+                '\t\tcompatible = "mmc-pwrseq-simple";\n'
+                '\t\tclocks = <&rk809 1>;\n'
+                '\t\tclock-names = "ext_clock";\n'
+                '\t\tpinctrl-names = "default";\n'
+                '\t\tpinctrl-0 = <&wifi_enable_h>;\n'
+                '\t\tpost-power-on-delay-ms = <200>;\n'
+                '\t\treset-gpios = <&gpio3 RK_PD5 GPIO_ACTIVE_LOW>;\n'
+                '\t};\n'
+                '};\n'
+                '\n'
+                '&pinctrl {\n'
+                '\twireless-wlan {\n'
+                '\t\twifi_enable_h: wifi-enable-h {\n'
+                '\t\t\trockchip,pins = <3 RK_PD5 RK_FUNC_GPIO &pcfg_pull_none>;\n'
+                '\t\t};\n'
+                '\t};\n'
+                '};\n'
+                '\n'
+                '&sdmmc2 {\n'
+                '\tmax-frequency = <150000000>;\n'
+                '\tno-sd;\n'
+                '\tno-mmc;\n'
+                '\tbus-width = <4>;\n'
+                '\tdisable-wp;\n'
+                '\tcap-sd-highspeed;\n'
+                '\tcap-sdio-irq;\n'
+                '\tkeep-power-in-suspend;\n'
+                '\tmmc-pwrseq = <&sdio_pwrseq>;\n'
+                '\tnon-removable;\n'
+                '\tpinctrl-names = "default";\n'
+                '\tpinctrl-0 = <&sdmmc2m0_bus4 &sdmmc2m0_cmd &sdmmc2m0_clk>;\n'
+                '\tsd-uhs-sdr104;\n'
+                '\tstatus = "okay";\n'
+                '};\n')
+
+          # 蓝色 USB3.0 A 口(J10)与 Type-C 同属 USB3.0 OTG，板子没有 ID 脚，
+          # 显式定死 host，避免角色被自供的 VBUS(经 R134/R136 分压回 VBUSDET) 带偏。
+          # maskrom 烧写不依赖 dr_mode，写死 host 不影响 RKDevTool 刷机。
+          s += ('\n/* ---- USB3.0 OTG 固定为 host（J10 蓝口） ---- */\n'
+                '&usb_host0_xhci {\n'
+                '\tdr_mode = "host";\n'
+                '\t/delete-property/ extcon;\n'
+                '\tstatus = "okay";\n'
+                '};\n')
+
+          # USB：两个 A 口和蓝色 USB3.0 口都由 vcc5v0_usb_host 供 5V（使能脚 GPIO0_A6）。
+          # evb1 原型没写 always-on，只靠 phy-supply 在 phy_power_on 时打开；官方 ATK dtsi
+          # 是 always-on + boot-on。这里跟官方对齐，避免端口一直没电、插什么都不枚举。
+          assert s.count('regulator-name = "vcc5v0_usb_host";') == 1, 'vcc5v0_usb_host not found'
+          s = s.replace('\t\tregulator-name = "vcc5v0_usb_host";',
+                        '\t\tregulator-name = "vcc5v0_usb_host";\n'
+                        '\t\tregulator-always-on;\n'
+                        '\t\tregulator-boot-on;')
+
           io.open(f'{RK}/rk3568-atk-dlrk3568.dts','w',encoding='utf-8').write(s)
           print('dts written')
           PY
