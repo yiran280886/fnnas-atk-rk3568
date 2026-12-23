@@ -1,0 +1,180 @@
+# =============================================================================
+# 单文件工作流：为「正点原子 ATK-DLRK3568」构建飞牛（FnNAS）arm64 固件
+#
+# 用法（只需要上传这一个文件）：
+#   仓库首页 → Add file → Create new file
+#   文件名填：  .github/workflows/build-atk-rk3568.yml
+#   把本文件全部内容粘进去（Ctrl+V）→ Commit changes
+#   然后 Actions → Build FnNAS ATK-DLRK3568 → Run workflow
+#
+# 特点：
+#   * 不依赖仓库里任何其它文件，dtb / u-boot / 板级补丁全部现场生成
+#   * 产物发到 Release，国内可用 https://gh-proxy.com/ 前缀加速下载
+# =============================================================================
+name: Build FnNAS ATK-DLRK3568
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel:
+        description: "内核：6.18.y 自动取最新，或精确写 6.18.18"
+        required: true
+        default: "6.18.y"
+      size:
+        description: "分区 BOOT/ROOTFS MiB"
+        required: true
+        default: "512/6144"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      BOARD: atk-rk3568
+      DTB: rk3568-atk-dlrk3568.dtb
+      UBOOT_TAG: v2027.01-rc5
+      DDR: rk3568_ddr_1560MHz_v1.26.bin
+      BL31: rk3568_bl31_v1.46.elf
+      BASE_IMG: https://github.com/ophub/fnnas/releases/download/fnnas_base_image/fnnas-official-arm64-image_rockchip_1253.img.xz
+    steps:
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: 取回 ophub/fnnas
+        run: git clone --depth 1 https://github.com/ophub/fnnas.git fnnas
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc-aarch64-linux-gnu device-tree-compiler bc bison flex libssl-dev swig \
+            python3-pyelftools uuid-runtime cpio rsync pigz xz-utils parted dosfstools \
+            btrfs-progs $(cat fnnas/make-fnnas/scripts/ubuntu2404-make-fnnas-depends)
+
+      - name: 生成并编译板级 dtb
+        run: |
+          set -e
+          git clone --depth 1 --branch v6.18 --filter=blob:none --sparse \
+            https://github.com/torvalds/linux.git /tmp/lx
+          cd /tmp/lx && git sparse-checkout set arch/arm64/boot/dts/rockchip include/dt-bindings
+          RK=/tmp/lx/arch/arm64/boot/dts/rockchip
+          # 以 rk3568-evb1-v10 为基准裁改：同 RK809-5 PMIC + 双千兆 RGMII
+          python3 - <<'PY'
+          import io
+          RK='/tmp/lx/arch/arm64/boot/dts/rockchip'
+          s=io.open(f'{RK}/rk3568-evb1-v10.dts',encoding='utf-8').read()
+          s=s.replace('model = "Rockchip RK3568 EVB1 DDR4 V10 Board";',
+                      'model = "Alientek ATK-DLRK3568 Board";')
+          s=s.replace('compatible = "rockchip,rk3568-evb1-v10", "rockchip,rk3568";',
+                      'compatible = "rockchip,rk3568-atk-dlrk3568", "rockchip,rk3568";')
+          hdr = ('// SPDX-License-Identifier: (GPL-2.0+ OR MIT)\n'
+                 '/*\n'
+                 ' * Alientek ATK-DLRK3568 (ATK-CLRK3568F core board) - RK3568\n'
+                 ' * 由 rk3568-evb1-v10.dts 裁改：RK809-5 PMIC / 双千兆 RGMII / eMMC / TF\n'
+                 ' * 新增 M.2 NVMe(pcie3x2) 与 SATA(7pin) 节点，供 NAS 用途\n'
+                 ' */')
+          s = s.replace('// SPDX-License-Identifier: (GPL-2.0+ OR MIT)', hdr, 1)
+          s += ('\n/* ---- ATK-DLRK3568 板级新增 ---- */\n'
+                '&pcie30phy { status = "okay"; };\n'
+                '&pcie3x2   { status = "okay"; };   /* M.2 M-Key NVMe，不通需补 reset-gpios */\n'
+                '&sata0     { status = "okay"; };   /* SATA 7pin，与 USB3.0 共用 combo PHY */\n')
+          io.open(f'{RK}/rk3568-atk-dlrk3568.dts','w',encoding='utf-8').write(s)
+          print('dts written')
+          PY
+          cpp -nostdinc -I/tmp/lx/include -I"$RK" -I"$RK" -undef -D__DTS__ \
+            -x assembler-with-cpp "$RK/rk3568-atk-dlrk3568.dts" -o /tmp/atk.pre.dts
+          dtc -I dts -O dtb -o "/tmp/$DTB" /tmp/atk.pre.dts 2> /tmp/dtc.log || { tail -20 /tmp/dtc.log; exit 1; }
+          grep -c Warning /tmp/dtc.log || true
+          dtc -I dtb -O dts "/tmp/$DTB" 2>/dev/null | grep -m1 model
+          ls -l "/tmp/$DTB"
+
+      - name: 编译 Rockchip 通用 u-boot
+        run: |
+          set -eo pipefail
+          git clone --depth 1 --branch "$UBOOT_TAG" https://github.com/u-boot/u-boot.git /tmp/uboot
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/rockchip-linux/rkbin.git /tmp/rkbin
+          cd /tmp/rkbin && git sparse-checkout set bin/rk35
+          cd /tmp/uboot
+          export ARCH=arm CROSS_COMPILE=aarch64-linux-gnu-
+          make generic-rk3568_defconfig > /dev/null
+          make -j"$(nproc)" ROCKCHIP_TPL="/tmp/rkbin/bin/rk35/$DDR" BL31="/tmp/rkbin/bin/rk35/$BL31" 2>&1 | tail -3
+          ls -l u-boot-rockchip.bin idbloader.img u-boot.itb
+          sha256sum u-boot-rockchip.bin
+
+      - name: 给 ophub 打板级补丁
+        run: |
+          set -e
+          cd fnnas
+          CONF=make-fnnas/fnnas-files/common-files/etc/model_database.conf
+          grep -q "atk-rk3568" "$CONF" || cat >> "$CONF" <<'EOF'
+          # 正点原子 ATK-DLRK3568（ATK-CLRK3568F 核心板）
+          r237    :ATK-DLRK3568                                  :rk3568   :rk3568-atk-dlrk3568.dtb                  :NA                           :NA                                  :u-boot-rockchip.bin             :2/4GB-LPDDR4,32/64G-eMMC,TF,SATA,M.2-NVMe,2x1Gb-Nic :rockchip/all :rockchip :rk3568 :armbianEnv.txt :${{ github.actor }} :atk-rk3568 :yes
+          EOF
+          mkdir -p make-fnnas/u-boot/rockchip/atk-rk3568
+          cp -f /tmp/uboot/u-boot-rockchip.bin make-fnnas/u-boot/rockchip/atk-rk3568/
+          cp -f "/tmp/$DTB" .
+          python3 - <<'PY'
+          import io
+          p='renas'; s=io.open(p,encoding='utf-8').read()
+          a='tar --no-same-owner -mxzf "${kernel_dtb}" -C "${tag_bootfs}/dtb/${PLATFORM}" || error_msg "Failed to extract DTB files."'
+          if 'atk-rk3568 dtb injection' not in s:
+              assert a in s, 'dtb anchor not found'
+              inj=('\n    # >>> atk-rk3568 dtb injection >>>\n'
+                   '    cp -f "${current_path}/rk3568-atk-dlrk3568.dtb" "${tag_bootfs}/dtb/${PLATFORM}/rk3568-atk-dlrk3568.dtb" || error_msg "Failed to inject ATK dtb."\n'
+                   '    # <<< atk-rk3568 dtb injection <<<')
+              s=s.replace(a,a+inj,1)
+          g='if [[ -n "${uboot_num}" && "${uboot_num}" -le "5" ]]; then'
+          gn='if [[ -n "${uboot_num}" && "${uboot_num}" -le "5" && ! -d "${uboot_path}/rockchip/atk-rk3568" ]]; then'
+          if gn not in s:
+              s=s.replace(g,gn,1)
+          io.open(p,'w',encoding='utf-8').write(s)
+          print('renas patched')
+          PY
+          bash -n renas
+          grep -n "atk-rk3568 dtb injection" renas | head -2
+
+      - name: 下载官方 arm64 飞牛镜像
+        run: |
+          set -e
+          mkdir -p fnnas/fnnas-arm64
+          curl -fL --retry 5 -o "fnnas/fnnas-arm64/${BASE_IMG##*/}" "$BASE_IMG"
+          ls -lh fnnas/fnnas-arm64
+          df -h /
+
+      - name: 打包镜像
+        run: |
+          set -e
+          cd fnnas
+          sudo ./renas -b atk-rk3568 -k "${{ inputs.kernel }}" -s "${{ inputs.size }}" -n "${{ github.actor }}"
+          ls -lh fnnas/out
+          cd fnnas/out && sha256sum *.img.gz | tee sha256sums.txt
+
+      - name: 发布到 Release（供 gh-proxy 加速下载）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fnnas-atk-rk3568-${{ github.run_number }}
+          name: FnNAS ATK-DLRK3568 build ${{ github.run_number }}
+          body: |
+            内核：${{ inputs.kernel }}
+            分区：${{ inputs.size }}
+            板级：atk-rk3568（正点原子 ATK-DLRK3568 / ATK-CLRK3568F）
+            国内下载加速：在下面附件链接前加 https://gh-proxy.com/
+          files: |
+            fnnas/out/*.img.gz
+            fnnas/out/sha256sums.txt
+          make_latest: true
+
+      - name: 输出下载地址
+        run: |
+          echo "## 下载（国内加速）" >> $GITHUB_STEP_SUMMARY
+          for f in fnnas/out/*.img.gz; do
+            n=$(basename "$f")
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "https://gh-proxy.com/https://github.com/${{ github.repository }}/releases/download/fnnas-atk-rk3568-${{ github.run_number }}/$n" >> $GITHUB_STEP_SUMMARY
+          done
