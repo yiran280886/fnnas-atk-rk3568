@@ -62,9 +62,14 @@ jobs:
             rm -rf /tmp/lx
           done
           test -d /tmp/lx/scripts || { echo "内核源码没拉下来"; exit 1; }
+          # `make scripts` 只出 fixdep 一类；modpost 由 prepare0 构建（Makefile: prepare0 → $(build)=scripts/mod），
+          # 所以必须走 modules_prepare，否则后面 kbuild 会报 "No rule to make target scripts/mod/modpost"
           make -C /tmp/lx ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig > /dev/null
-          make -C /tmp/lx ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" scripts > /tmp/hosttools.log 2>&1 || {
-            tail -60 /tmp/hosttools.log; exit 1; }
+          make -C /tmp/lx ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" modules_prepare \
+            > /tmp/hosttools.log 2>&1 || { tail -60 /tmp/hosttools.log; exit 1; }
+          for t in scripts/basic/fixdep scripts/mod/modpost; do
+            test -x "/tmp/lx/$t" || { echo "host 工具缺失: $t"; ls -l "/tmp/lx/$(dirname $t)" | head -20; exit 1; }
+          done
           # 用新编出来的脚本目录整体覆盖内核头里的 scripts/（里面全是 x86_64 的 host 工具）
           rsync -a --delete /tmp/lx/scripts/ /tmp/ksrc/scripts/
           file /tmp/ksrc/scripts/basic/fixdep /tmp/ksrc/scripts/mod/modpost
