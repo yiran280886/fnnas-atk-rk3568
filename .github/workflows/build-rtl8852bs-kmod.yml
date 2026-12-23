@@ -1,0 +1,109 @@
+# 用厂商源码交叉编译 RTL8852BS（SDIO）驱动，产出 8852bs.ko
+# ---------------------------------------------------------------------------
+# 为什么需要它：飞牛 6.18.18-trim 内核只有 rtw89（PCI/USB），没有 SDIO 版；
+# RTL8852BS 是 SDIO 器件，必须用 Realtek 厂商驱动（armbian/wifi-rtl8852bs，
+# 源码来自 BianbuLinux/linux-6.1 与 rockchip-linux 的 rockchip_wlan/rtl8852bs）。
+# 编译用的内核头来自 ophub/fnnas 发布的同版本 header 包，vermagic 与板上内核一致。
+# 该工作流只负责"能不能编出来、vermagic 对不对"，产物是 artifact；
+# 注入镜像、开机加载是下一步（等这里绿了再接进主构建）。
+name: Build RTL8852BS SDIO kmod
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: "飞牛内核版本"
+        default: "6.18.18"
+        required: true
+      kernel_family:
+        description: "内核平台包（rockchip）"
+        default: "rockchip"
+        required: true
+
+jobs:
+  kmod:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 安装交叉编译工具
+        run: |
+          set -e
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-aarch64-linux-gnu bc bison flex libssl-dev libelf-dev xz-utils
+
+      - name: 下载并解出飞牛内核头（vermagic 对齐）
+        env:
+          KV: ${{ inputs.kernel_version }}
+          KF: ${{ inputs.kernel_family }}
+        run: |
+          set -e
+          URL="https://github.com/ophub/fnnas/releases/download/kernel_fnnas/${KV}-${KF}.tar.gz"
+          for p in "https://gh-proxy.com/" "https://v4.gh-proxy.org/" ""; do
+            echo "== try ${p}${URL}"
+            if curl -fL --retry 3 --connect-timeout 20 -o /tmp/k.tgz "${p}${URL}"; then break; fi
+          done
+          test -s /tmp/k.tgz
+          tar -xzf /tmp/k.tgz -C /tmp
+          mkdir -p /tmp/ksrc
+          tar -xzf "/tmp/${KV}-${KF}/header-${KF}-${KV}-trim.tar.gz" -C /tmp/ksrc
+          echo "== kernel.release =="; cat /tmp/ksrc/include/config/kernel.release
+          echo "== utsrelease =="; cat /tmp/ksrc/include/generated/utsrelease.h
+          test -s /tmp/ksrc/Module.symvers || { echo "缺 Module.symvers，无法保证符号版本"; exit 1; }
+
+      - name: 拉取厂商驱动源码
+        run: |
+          set -e
+          REPO="https://github.com/armbian/wifi-rtl8852bs.git"
+          for p in "https://gh-proxy.com/" "https://v4.gh-proxy.org/" ""; do
+            echo "== try ${p}${REPO}"
+            if git clone --depth 1 "${p}${REPO}" /tmp/drv; then break; fi
+            rm -rf /tmp/drv
+          done
+          test -d /tmp/drv/core || { echo "驱动源码没拉下来"; exit 1; }
+          echo "== 驱动版本 =="; git -C /tmp/drv log -1 --format='%H %ad %s' --date=short
+
+      - name: 编译 8852bs.ko
+        run: |
+          set -e
+          cd /tmp/drv
+          # 关掉厂商调试打印（armbian 官方构建同样这么处理）
+          sed -i 's/^CONFIG_RTW_DEBUG.*/CONFIG_RTW_DEBUG = n/' Makefile || true
+          make -j"$(nproc)" \
+            ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            KSRC=/tmp/ksrc KVER="$(cat /tmp/ksrc/include/config/kernel.release)" \
+            MODULE_NAME=8852bs \
+            CONFIG_RTL8852BS=m CONFIG_SDIO_HCI=y CONFIG_RTKM=n \
+            CONFIG_PLATFORM_ARM_ROCKCHIP=y CONFIG_RTW_ANDROID=0 \
+            modules 2>&1 | tee /tmp/build.log
+          ls -l 8852bs.ko
+
+      - name: 校验 vermagic 与产物
+        run: |
+          set -e
+          cd /tmp/drv
+          file 8852bs.ko
+          echo "== vermagic =="
+          modinfo -F vermagic 8852bs.ko | tee /tmp/vermagic.txt
+          KREL="$(cat /tmp/ksrc/include/config/kernel.release)"
+          case "$(cat /tmp/vermagic.txt)" in
+            "$KREL "*) echo "vermagic 与内核 ${KREL} 匹配";;
+            *) echo "vermagic 不匹配，期望前缀 ${KREL}"; exit 1;;
+          esac
+          echo "== 依赖的 cfg80211/mac80211 符号（前 20 条）=="
+          modinfo -F depends 8852bs.ko
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtl8852bs-kmod
+          path: |
+            /tmp/drv/8852bs.ko
+            /tmp/vermagic.txt
+            /tmp/build.log
+
+      - name: 失败时把日志尾巴打到摘要
+        if: failure()
+        run: |
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          tail -120 /tmp/build.log 2>/dev/null >> $GITHUB_STEP_SUMMARY || echo "no build log" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
