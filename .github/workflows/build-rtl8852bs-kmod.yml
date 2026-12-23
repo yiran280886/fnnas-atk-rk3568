@@ -50,6 +50,30 @@ jobs:
           echo "== utsrelease =="; cat /tmp/ksrc/include/generated/utsrelease.h
           test -s /tmp/ksrc/Module.symvers || { echo "缺 Module.symvers，无法保证符号版本"; exit 1; }
 
+      - name: 重建内核 host 工具（头包里的 fixdep/modpost 是 arm64 的，x86 runner 跑不了）
+        run: |
+          set -e
+          echo "== 头包自带的 host 工具架构 =="
+          file /tmp/ksrc/scripts/basic/fixdep || true
+          REPO="https://github.com/torvalds/linux.git"
+          for p in "https://gh-proxy.com/" "https://v4.gh-proxy.org/" ""; do
+            echo "== try ${p}${REPO} (v6.18)"
+            if git clone --depth 1 --branch v6.18 "${p}${REPO}" /tmp/lx; then break; fi
+            rm -rf /tmp/lx
+          done
+          test -d /tmp/lx/scripts || { echo "内核源码没拉下来"; exit 1; }
+          make -C /tmp/lx ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig > /dev/null
+          make -C /tmp/lx ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" scripts > /tmp/hosttools.log 2>&1 || {
+            tail -60 /tmp/hosttools.log; exit 1; }
+          # 用新编出来的脚本目录整体覆盖内核头里的 scripts/（里面全是 x86_64 的 host 工具）
+          rsync -a --delete /tmp/lx/scripts/ /tmp/ksrc/scripts/
+          file /tmp/ksrc/scripts/basic/fixdep /tmp/ksrc/scripts/mod/modpost
+          # 造一个 .config 免得 kbuild 抱怨，再把 auto.conf/autoconf.h 的时间戳压后，
+          # 否则它会想跑 syncconfig，而头包里没有完整 Kconfig
+          cp -f /tmp/ksrc/include/config/auto.conf /tmp/ksrc/.config
+          sleep 1
+          touch /tmp/ksrc/include/config/auto.conf /tmp/ksrc/include/generated/autoconf.h
+
       - name: 拉取厂商驱动源码
         run: |
           set -e
