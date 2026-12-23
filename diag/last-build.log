@@ -1,15 +1,17 @@
 == run ==
-run #3  kernel=6.18.y  size=512/4096
+run #4  kernel=6.18.y  size=512/4096
 == date ==
-Wed Dec 23 02:54:07 UTC 2026
+Wed Dec 23 03:06:01 UTC 2026
 == df -h / ==
 Filesystem      Size  Used Avail Use% Mounted on
 /dev/root       145G   33G  112G  23% /
 == ls fnnas/fnnas-arm64 ==
 total 2.4G
--rw-r--r-- 1 runner runner 3.7G Dec 23 02:51 fnnas-official-arm64-image_rockchip_1253.img
-== ls fnnas/out ==
-ls: cannot access 'fnnas/out': No such file or directory
+-rw-r--r-- 1 runner runner 3.7G Dec 23 03:02 fnnas-official-arm64-image_rockchip_1253.img
+== dist ==
+total 0
+== 任意 img.gz ==
+-rw-r--r-- 1 root root 1.8G Dec 23 03:05 ./fnnas/fnnas/out/fnnas_rockchip_atk-rk3568_k6.18.18_2026.12.23.img.gz
 == losetup -a ==
 == renas 日志尾部 ==
 [[95m STEPS [0m] Welcome to the FnNAS image builder!
