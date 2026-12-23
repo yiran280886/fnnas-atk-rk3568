@@ -1,20 +1,20 @@
 == run ==
-run #2  kernel=6.18.y  size=512/4096
+run #1  kernel=6.18.y  size=512/4096
 == date ==
-Wed Dec 23 09:49:55 UTC 2026
+Wed Dec 23 10:55:39 UTC 2026
 == df -h / ==
 Filesystem      Size  Used Avail Use% Mounted on
 /dev/root       145G   36G  109G  25% /
 == ls fnnas/fnnas-arm64 ==
 total 2.4G
--rw-r--r-- 1 runner runner 3.7G Dec 23 09:37 fnnas-official-arm64-image_rockchip_1253.img
+-rw-r--r-- 1 runner runner 3.7G Dec 23 10:46 fnnas-official-arm64-image_rockchip_1253.img
 == dist ==
-total 1855208
--rw-r--r-- 1 runner runner 1899723127 Dec 23 09:44 fnnas_rockchip_atk-rk3568_k6.18.18_2026.12.23.img.gz
--rw-r--r-- 1 runner runner        119 Dec 23 09:44 sha256sums.txt
+total 1855124
+-rw-r--r-- 1 runner runner 1899637158 Dec 23 10:54 fnnas_rockchip_atk-rk3568_k6.18.18_2026.12.23.img.gz
+-rw-r--r-- 1 runner runner        119 Dec 23 10:54 sha256sums.txt
 1.8G	dist
 == 任意 img.gz / 分卷 ==
--rw-r--r-- 1 runner runner 1899723127 Dec 23 09:44 ./dist/fnnas_rockchip_atk-rk3568_k6.18.18_2026.12.23.img.gz
+-rw-r--r-- 1 runner runner 1899637158 Dec 23 10:54 ./dist/fnnas_rockchip_atk-rk3568_k6.18.18_2026.12.23.img.gz
 == losetup -a ==
 == renas 日志尾部 ==
 [[95m STEPS [0m] Welcome to the FnNAS image builder!
