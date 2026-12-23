@@ -139,11 +139,14 @@ jobs:
           bash -n renas
           grep -n "atk-rk3568 dtb injection" renas | head -2
 
-      - name: 下载官方 arm64 飞牛镜像
+      - name: 下载并解压官方 arm64 飞牛镜像
         run: |
-          set -e
+          set -eo pipefail
           mkdir -p fnnas/fnnas-arm64
-          curl -fL --retry 5 -o "fnnas/fnnas-arm64/${BASE_IMG##*/}" "$BASE_IMG"
+          curl -fL --retry 5 --retry-delay 5 -o /tmp/base.img.xz "$BASE_IMG"
+          ls -lh /tmp/base.img.xz
+          xz -d /tmp/base.img.xz
+          mv /tmp/base.img "fnnas/fnnas-arm64/$(basename "$BASE_IMG" .xz)"
           ls -lh fnnas/fnnas-arm64
           df -h /
 
