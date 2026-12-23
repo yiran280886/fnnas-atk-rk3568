@@ -1,20 +1,20 @@
 == run ==
-run #6  kernel=6.18.y  size=512/4096
+run #7  kernel=6.18.y  size=512/4096
 == date ==
-Wed Dec 23 07:59:08 UTC 2026
+Wed Dec 23 08:32:27 UTC 2026
 == df -h / ==
 Filesystem      Size  Used Avail Use% Mounted on
-/dev/root       145G   33G  112G  23% /
+/dev/root       145G   40G  105G  28% /
 == ls fnnas/fnnas-arm64 ==
 total 2.4G
--rw-r--r-- 1 runner runner 3.7G Dec 23 07:54 fnnas-official-arm64-image_rockchip_1253.img
+-rw-r--r-- 1 runner runner 3.7G Dec 23 08:25 fnnas-official-arm64-image_rockchip_1253.img
 == dist ==
-total 1806208
--rw-r--r-- 1 runner runner 1849548094 Dec 23 07:57 fnnas_rockchip_atk-rk3568_k6.18.18_2026.12.23.img.gz
--rw-r--r-- 1 runner runner        119 Dec 23 07:58 sha256sums.txt
+total 1806156
+-rw-r--r-- 1 runner runner 1849491508 Dec 23 08:31 fnnas_rockchip_atk-rk3568_k6.18.18_2026.12.23.img.gz
+-rw-r--r-- 1 runner runner        119 Dec 23 08:31 sha256sums.txt
 1.8G	dist
 == 任意 img.gz / 分卷 ==
--rw-r--r-- 1 runner runner 1849548094 Dec 23 07:57 ./dist/fnnas_rockchip_atk-rk3568_k6.18.18_2026.12.23.img.gz
+-rw-r--r-- 1 runner runner 1849491508 Dec 23 08:31 ./dist/fnnas_rockchip_atk-rk3568_k6.18.18_2026.12.23.img.gz
 == losetup -a ==
 == renas 日志尾部 ==
 [[95m STEPS [0m] Welcome to the FnNAS image builder!
@@ -42,10 +42,10 @@ total 1806208
 
 [[94m INFO [0m] Server space usage before building: 
 Filesystem     Type  Size  Used Avail Use% Mounted on
-/dev/root      ext4  145G   31G  114G  22% / 
+/dev/root      ext4  145G   34G  111G  24% / 
 
 [[95m STEPS [0m] Building FnNAS system images...
-(1.1) Building FnNAS [[92m atk-rk3568 - 6.18.18 [0m]. Remaining space: 113 GiB.
+(1.1) Building FnNAS [[92m atk-rk3568 - 6.18.18 [0m]. Remaining space: 110 GiB.
  [🌿] (1/7) Extracting FnNAS files.
  [🌿] (2/7) Creating FnNAS image.
  [🌿] (3/7) Copying FnNAS files.
@@ -57,6 +57,6 @@ Filesystem     Type  Size  Used Avail Use% Mounted on
 
 [[95m STEPS [0m] Server space usage after building: 
 Filesystem     Type  Size  Used Avail Use% Mounted on
-/dev/root      ext4  145G   33G  112G  23% / 
+/dev/root      ext4  145G   36G  109G  25% / 
 
 [[92m SUCCESS [0m] All processes completed successfully.
