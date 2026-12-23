@@ -139,13 +139,13 @@ jobs:
               return t
 
           targets = [
-              ('rk3568-atk-dlrk3568', variant('rgmii-id', 1, 1),               'rgmii-id',   '0/1', 'BASE 按原理图修正 ETH1 PHY=0x01 + rgmii-id + 保留复位'),
-              ('rk3568-atk-v0',       variant('rgmii-id', 0, 1),               'rgmii-id',   '0/0', 'v0 旧基线：PHY 地址 0/0（上一版固件，对照用）'),
-              ('rk3568-atk-v1',       variant('rgmii-id', 1, 0),               'rgmii-id',   '0/1', 'v1 修正地址 + 去掉 PHY 复位脚'),
-              ('rk3568-atk-v2',       variant('rgmii', 1, 0),                  'rgmii',      '0/1', 'v2 修正地址 + rgmii（无延时）+ 去复位'),
-              ('rk3568-atk-v3',       variant('rgmii-rxid', 1, 0),             'rgmii-rxid', '0/1', 'v3 修正地址 + rgmii-rxid'),
-              ('rk3568-atk-v4',       variant('rgmii-txid', 1, 0),             'rgmii-txid', '0/1', 'v4 修正地址 + rgmii-txid'),
-              ('rk3568-atk-v5',       variant('rgmii-id', 1, 0, handle=False), 'rgmii-id',   '0/1', 'v5 不给 phy-handle，让内核自动扫 MDIO'),
+              ('rk3568-atk-dlrk3568', variant('rgmii-id', 1, 1),               'rgmii-id',   '0/1', '默认：地址已修正 + rgmii-id + 复位脚（官网确认 PD3/PD1）'),
+              ('rk3568-atk-v0',       variant('rgmii-id', 0, 1),               'rgmii-id',   '0/0', 'v0 旧基线：PHY 地址 0/0，对照上一版固件'),
+              ('rk3568-atk-v1',       variant('rgmii', 1, 1),                  'rgmii',      '0/1', 'v1 地址已修 + rgmii（MAC 与 PHY 都不加延时）'),
+              ('rk3568-atk-v2',       variant('rgmii-rxid', 1, 1),             'rgmii-rxid', '0/1', 'v2 地址已修 + 只让 PHY 加 RX 延时'),
+              ('rk3568-atk-v3',       variant('rgmii-txid', 1, 1),             'rgmii-txid', '0/1', 'v3 地址已修 + 只让 PHY 加 TX 延时'),
+              ('rk3568-atk-v4',       variant('rgmii-id', 1, 0),               'rgmii-id',   '0/1', 'v4 地址已修 + 去掉 PHY 复位脚（兜底）'),
+              ('rk3568-atk-v5',       variant('rgmii-id', 1, 0, handle=False), 'rgmii-id',   '0/1', 'v5 地址已修 + 不写 phy-handle，让内核自己扫 MDIO'),
           ]
 
           def phy_addr_of(back, mac):
