@@ -176,10 +176,10 @@ jobs:
           assert 'pinctrl-0 = <&gmac0_miim' in s, 'gmac0 pinctrl rewrite failed'
           assert 'pinctrl-0 = <&gmac1m1_miim' in s, 'gmac1 pinctrl rewrite failed'
 
-          # 板载 WiFi：RTL8852BS（SDIO 接口）。依据官方板级 dts：SDIO 走 sdmmc2(m0)，
-          # 模组供电/复位是 GPIO3_D5，32.768k 由 RK809 供给。主线 rtw89 只有 PCI/USB 版、
-          # 没有 SDIO 驱动，所以这里只补总线与上电时序：刷机后若模组正常，会打印
-          # "mmc2: new SDIO card"，据此可判断硬件；驱动另议。
+          # 板载 WiFi：RTL8852BS（SDIO 接口）。以下 sdmmc2 段逐字对齐官方板级 dts：
+          # SDIO 走 sdmmc2(m0)，模组复位/使能是 GPIO3_D5，32.768k 由 RK809 供。
+          # 主线 rtw89 只有 PCI/USB 版、没有 SDIO 驱动，所以这里先只补总线与上电时序：
+          # 刷机后若模组正常，会打印 "mmc2: new SDIO card"，据此判断硬件；驱动走厂商外编。
           s += ('\n/* ---- 板载 RTL8852BS WiFi (SDIO) ---- */\n'
                 '&{/} {\n'
                 '\tsdio_pwrseq: sdio-pwrseq {\n'
@@ -191,12 +191,27 @@ jobs:
                 '\t\tpost-power-on-delay-ms = <200>;\n'
                 '\t\treset-gpios = <&gpio3 RK_PD5 GPIO_ACTIVE_LOW>;\n'
                 '\t};\n'
+                '\n'
+                '\t/* 官方同名节点：hci 侧唤醒线，主线无 wlan-platdata 驱动，留着只为与官方一致 */\n'
+                '\twireless_wlan: wireless-wlan {\n'
+                '\t\tcompatible = "wlan-platdata";\n'
+                '\t\tpinctrl-names = "default";\n'
+                '\t\tpinctrl-0 = <&wifi_host_wake_irq>;\n'
+                '\t\twifi_chip_type = "rtl8852bs";\n'
+                '\t\tWIFI,poweren_gpio = <&gpio3 RK_PD5 GPIO_ACTIVE_HIGH>;\n'
+                '\t\tWIFI,host_wake_irq = <&gpio3 RK_PD4 GPIO_ACTIVE_HIGH>;\n'
+                '\t\tstatus = "okay";\n'
+                '\t};\n'
                 '};\n'
                 '\n'
                 '&pinctrl {\n'
                 '\twireless-wlan {\n'
                 '\t\twifi_enable_h: wifi-enable-h {\n'
                 '\t\t\trockchip,pins = <3 RK_PD5 RK_FUNC_GPIO &pcfg_pull_none>;\n'
+                '\t\t};\n'
+                '\n'
+                '\t\twifi_host_wake_irq: wifi-host-wake-irq {\n'
+                '\t\t\trockchip,pins = <3 RK_PD4 RK_FUNC_GPIO &pcfg_pull_down>;\n'
                 '\t\t};\n'
                 '\t};\n'
                 '};\n'
@@ -303,6 +318,60 @@ jobs:
           ls -lh fnnas/fnnas-arm64
           df -h /
 
+      # ---------------------------------------------------------------------
+      # 板载 RTL8852BS 是 SDIO 器件，飞牛内核只有 rtw89（PCI/USB）没有 SDIO 版，
+      # 因此用厂商源码（armbian/wifi-rtl8852bs，源自 Bianbu/rockchip rockchip_wlan）
+      # 对着同一版本内核头外编 8852bs.ko。失败不阻断主流程（网口修复优先）。
+      # ---------------------------------------------------------------------
+      - name: 编译 RTL8852BS SDIO 驱动（厂商源码）
+        continue-on-error: true
+        run: |
+          set -eo pipefail
+          sudo apt-get install -y --no-install-recommends libelf-dev > /dev/null
+          KV="${{ inputs.kernel }}"
+          case "$KV" in 6.18.y|*.*.y) KV=6.18.18;; esac
+          mkdir -p /tmp/rtl8852bs
+          # 1) 内核头（Module.symvers / autoconf.h / kernel.release，保证 vermagic 对齐）
+          URL="https://github.com/ophub/fnnas/releases/download/kernel_fnnas/${KV}-rockchip.tar.gz"
+          for p in "https://gh-proxy.com/" "https://v4.gh-proxy.org/" ""; do
+            echo "== try ${p}${URL}"
+            if curl -fL --retry 3 --connect-timeout 20 -o /tmp/k.tgz "${p}${URL}"; then break; fi
+          done
+          tar -xzf /tmp/k.tgz -C /tmp
+          mkdir -p /tmp/ksrc
+          tar -xzf "/tmp/${KV}-rockchip/header-rockchip-${KV}-trim.tar.gz" -C /tmp/ksrc
+          cat /tmp/ksrc/include/config/kernel.release
+          test -s /tmp/ksrc/Module.symvers
+          # 2) host 工具：头包自带的是 arm64 ELF，必须用同版本源码重编 x86_64 版
+          for p in "https://gh-proxy.com/" "https://v4.gh-proxy.org/" ""; do
+            if git clone --depth 1 --branch v6.18 "${p}https://github.com/torvalds/linux.git" /tmp/lxw; then break; fi
+            rm -rf /tmp/lxw
+          done
+          make -C /tmp/lxw ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig > /dev/null
+          make -C /tmp/lxw ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" modules_prepare > /tmp/hosttools.log 2>&1 \
+            || { tail -40 /tmp/hosttools.log; exit 1; }
+          rsync -a --delete /tmp/lxw/scripts/ /tmp/ksrc/scripts/
+          file /tmp/ksrc/scripts/basic/fixdep /tmp/ksrc/scripts/mod/modpost
+          cp -f /tmp/ksrc/include/config/auto.conf /tmp/ksrc/.config
+          sleep 1
+          touch /tmp/ksrc/include/config/auto.conf /tmp/ksrc/include/generated/autoconf.h
+          # 3) 厂商驱动
+          for p in "https://gh-proxy.com/" "https://v4.gh-proxy.org/" ""; do
+            if git clone --depth 1 "${p}https://github.com/armbian/wifi-rtl8852bs.git" /tmp/drv; then break; fi
+            rm -rf /tmp/drv
+          done
+          cd /tmp/drv
+          sed -i 's/^CONFIG_RTW_DEBUG.*/CONFIG_RTW_DEBUG = n/' Makefile || true
+          make -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            KSRC=/tmp/ksrc KVER="$(cat /tmp/ksrc/include/config/kernel.release)" \
+            MODULE_NAME=8852bs \
+            CONFIG_RTL8852BS=m CONFIG_SDIO_HCI=y CONFIG_RTKM=n \
+            CONFIG_PLATFORM_ARM_ROCKCHIP=y CONFIG_RTW_ANDROID=0 \
+            modules 2>&1 | tail -20
+          ls -l 8852bs.ko
+          modinfo -F vermagic 8852bs.ko
+          cp -f 8852bs.ko /tmp/rtl8852bs/8852bs.ko
+
       - name: 打包镜像
         run: |
           set -eo pipefail
@@ -328,6 +397,64 @@ jobs:
           sha256sum *.img.gz | tee sha256sums.txt
           if [ "$BYTES" -ge 2000000000 ]; then
             echo "::warning::体积超过 Release 单文件 2GB 限制，自动分卷"
+            split -b 1900m -d -a 2 *.img.gz part-
+            rm -f *.img.gz
+            echo "# 合并方法：cat part-* > 原镜像.img.gz  然后按上面的 sha256 校验" >> sha256sums.txt
+          fi
+          ls -l
+
+      # 把 8852bs.ko 塞进镜像根分区：/lib/modules/<ver>/updates/trim/rtl8852bs/
+      # 和内核自带的 aic8800 同级；再 modules-load.d 让开机自动 modprobe。
+      # 固件是编译进驱动里的（hal8852b_fw.c），不需要放 /lib/firmware。
+      - name: 注入 WiFi 驱动到镜像
+        run: |
+          set -eo pipefail
+          KO=/tmp/rtl8852bs/8852bs.ko
+          if [ ! -f "$KO" ]; then
+            echo "::warning::没编出 8852bs.ko，跳过注入（镜像照常发布，WiFi 仍不可用）"
+            exit 0
+          fi
+          cd dist
+          if ! ls *.img.gz > /dev/null 2>&1 && ls part-* > /dev/null 2>&1; then
+            echo "检测到分卷，先合并"
+            cat part-* > merged.img.gz && rm -f part-* sha256sums.txt
+          fi
+          GZ="$(ls *.img.gz | head -n1)"
+          echo "目标镜像：$GZ（$(stat -c %s "$GZ") 字节）"
+          gunzip -c "$GZ" > /tmp/pack.img
+          sudo modprobe btrfs || true
+          LOOP="$(sudo losetup -Pf --show /tmp/pack.img)"
+          echo "loop = $LOOP"
+          sudo lsblk -no NAME,FSTYPE,SIZE "$LOOP" || true
+          ROOTPART="$(sudo lsblk -no NAME,FSTYPE,SIZE -b "$LOOP" \
+            | awk '$2=="ext4" || $2=="btrfs" {print $1, $3}' | sort -k2 -n | tail -n1 | awk '{print $1}')"
+          test -n "$ROOTPART" || { echo "::error::找不到根分区"; sudo losetup -d "$LOOP"; exit 1; }
+          MNT=/tmp/rootmnt
+          sudo mkdir -p "$MNT"
+          sudo mount -o rw "/dev/$ROOTPART" "$MNT"
+          KVER="$(ls "$MNT/lib/modules" | head -n1)"
+          echo "镜像内内核：$KVER"
+          sudo install -D -m 644 "$KO" "$MNT/lib/modules/$KVER/updates/trim/rtl8852bs/8852bs.ko"
+          echo "8852bs" | sudo tee "$MNT/etc/modules-load.d/rtl8852bs.conf" > /dev/null
+          sudo cp -a "$MNT/lib/modules/$KVER/modules.dep" /tmp/modules.dep.bak
+          if sudo depmod -b "$MNT" "$KVER"; then
+            echo "depmod OK"
+          else
+            echo "::warning::depmod 失败，恢复原来的 modules.dep"
+            sudo cp -a /tmp/modules.dep.bak "$MNT/lib/modules/$KVER/modules.dep"
+          fi
+          grep -c 8852bs "$MNT/lib/modules/$KVER/modules.dep" || true
+          grep -m1 8852bs "$MNT/lib/modules/$KVER/modules.alias" || true
+          sudo sync
+          sudo umount "$MNT"
+          sudo losetup -d "$LOOP"
+          gzip -6 -c /tmp/pack.img > "$GZ"
+          rm -f /tmp/pack.img
+          ls -l "$GZ"
+          sha256sum *.img.gz | tee sha256sums.txt
+          BYTES=$(stat -c %s *.img.gz)
+          if [ "$BYTES" -ge 2000000000 ]; then
+            echo "::warning::注入后超过 Release 单文件 2GB 限制，重新分卷"
             split -b 1900m -d -a 2 *.img.gz part-
             rm -f *.img.gz
             echo "# 合并方法：cat part-* > 原镜像.img.gz  然后按上面的 sha256 校验" >> sha256sums.txt
