@@ -165,13 +165,16 @@ jobs:
           df -h /
           sudo ./renas -b atk-rk3568 -k "${{ inputs.kernel }}" -s "${{ inputs.size }}" -n "${{ github.actor }}" 2>&1 | tee /tmp/build.log
           cd "${GITHUB_WORKSPACE}"
-          ls -lh fnnas/out || true
-          if ! ls fnnas/out/*.img.gz >/dev/null 2>&1; then
+          IMG="$(find fnnas -name '*.img.gz' -type f | head -n 1)"
+          if [ -z "$IMG" ]; then
             echo "::error::renas 未产出 .img.gz（完整日志见仓库 diag/last-build.log）"
             tail -25 /tmp/build.log
             exit 1
           fi
-          cd fnnas/out && sha256sum *.img.gz | tee sha256sums.txt
+          echo "找到产物：$IMG"
+          mkdir -p dist
+          mv "$IMG" dist/
+          cd dist && ls -lh && sha256sum *.img.gz | tee sha256sums.txt
 
       - name: 发布到 Release（供 gh-proxy 加速下载）
         uses: softprops/action-gh-release@v2
@@ -184,14 +187,14 @@ jobs:
             板级：atk-rk3568（正点原子 ATK-DLRK3568 / ATK-CLRK3568F）
             国内下载加速：在下面附件链接前加 https://gh-proxy.com/
           files: |
-            fnnas/out/*.img.gz
-            fnnas/out/sha256sums.txt
+            dist/*.img.gz
+            dist/sha256sums.txt
           make_latest: true
 
       - name: 输出下载地址
         run: |
           echo "## 下载（国内加速）" >> $GITHUB_STEP_SUMMARY
-          for f in fnnas/out/*.img.gz; do
+          for f in dist/*.img.gz; do
             n=$(basename "$f")
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "https://gh-proxy.com/https://github.com/${{ github.repository }}/releases/download/fnnas-atk-rk3568-${{ github.run_number }}/$n" >> $GITHUB_STEP_SUMMARY
@@ -209,7 +212,8 @@ jobs:
             echo "== date =="; date
             echo "== df -h / =="; df -h /
             echo "== ls fnnas/fnnas-arm64 =="; ls -lh fnnas/fnnas-arm64
-            echo "== ls fnnas/out =="; ls -lh fnnas/out
+            echo "== dist =="; ls -lh dist
+            echo "== 任意 img.gz =="; find . -name '*.img.gz' -type f -exec ls -lh {} \;
             echo "== losetup -a =="; losetup -a
             echo "== renas 日志尾部 =="; tail -c 25000 /tmp/build.log
           } > /tmp/diag.txt 2>&1
