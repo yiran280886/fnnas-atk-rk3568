@@ -144,7 +144,7 @@ jobs:
                           '\tassigned-clock-parents = <&cru SCLK_GMAC%d_RGMII_SPEED>;' % idx,
                           '\tassigned-clock-rates = <0>, <125000000>;']
               out += ['\tpinctrl-names = "default";',
-                      '\tpinctrl-0 = <&%s>;' % pins,
+                      '\tpinctrl-0 = <%s>;' % pins,
                       '\ttx_delay = <0x%02x>;' % tx,
                       '\trx_delay = <0x%02x>;' % rx]
               if handle:
@@ -167,6 +167,7 @@ jobs:
                                  lambda b, i=idx, p=pair: gmac_text(i, mode, p[0], p[1], reset, handle))
               t = block_edit(t, '&mdio0 {', lambda b: mdio_text(0, 0))
               t = block_edit(t, '&mdio1 {', lambda b: mdio_text(1, a1))
+              assert '<&&' not in t, 'pinctrl 拼接出现 <&& ，说明 & 加重复了'
               return t
 
           targets = [
