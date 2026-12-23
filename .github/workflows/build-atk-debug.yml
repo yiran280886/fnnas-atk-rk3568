@@ -112,40 +112,70 @@ jobs:
               lines[start:end + 1] = fn('\n'.join(lines[start:end + 1])).split('\n')
               return '\n'.join(lines)
 
-          # 只动 &mdio1 块内的 PHY：官方原理图标注 ETH1(MAC1) 的 PHY 地址是 0x01
-          def set_eth1_addr(t, addr):
-              def f(b):
-                  b = b.replace('ethernet-phy@0', 'ethernet-phy@%d' % addr)
-                  return b.replace('reg = <0x0>;', 'reg = <0x%x>;' % addr)
-              return block_edit(t, '&mdio1 {', f)
+          # ------------------------------------------------------------------
+          # 以正点原子官方 dts(atk-dlrk3568.dts) 为准，整块重写网口的四个节点：
+          #   1) 复位放在 gmac 节点，用 snps,reset-gpio（rk_gmac-dwmac 认这个，
+          #      在扫 MDIO 之前就把 PHY 放出复位；写在 phy 子节点里永远轮不到执行）
+          #   2) phy-mode = "rgmii"，TX/RX 延时由 MAC 侧给（官方值 0x3c/0x2f、0x4f/0x26）
+          #   3) mdio0/mdio1 的 PHY 都挂地址 0（两条独立总线，不冲突）
+          #   4) 补齐 assigned-clocks，把 SCLK_GMACx 定到 125M（官方 dts 有，我们之前漏了）
+          # ------------------------------------------------------------------
+          CRUH = os.path.join(INC, 'dt-bindings/clock/rk3568-cru.h')
+          CRU = io.open(CRUH, encoding='utf-8').read() if os.path.exists(CRUH) else ''
+          HAS_SPEED = ('SCLK_GMAC0_RGMII_SPEED' in CRU and 'SCLK_GMAC1_RGMII_SPEED' in CRU)
 
-          def strip_phy_reset(t):
-              for h in ('&mdio0 {', '&mdio1 {'):
-                  t = block_edit(t, h, lambda b: '\n'.join(
-                      l for l in b.split('\n') if 'reset-' not in l))
-              return t
+          def gmac_text(idx, mode, tx, rx, reset, handle):
+              if idx == 0:
+                  pins = ('gmac0_miim &gmac0_tx_bus2 &gmac0_rx_bus2 '
+                          '&gmac0_rgmii_clk &gmac0_rgmii_bus')
+              else:
+                  pins = ('gmac1m1_miim &gmac1m1_tx_bus2 &gmac1m1_rx_bus2 '
+                          '&gmac1m1_rgmii_clk &gmac1m1_rgmii_bus')
+              out = ['&gmac%d {' % idx,
+                     '\tphy-mode = "%s";' % mode,
+                     '\tclock_in_out = "output";']
+              if reset:
+                  out += ['\tsnps,reset-gpio = <&gpio2 RK_PD%d GPIO_ACTIVE_LOW>;' % (3 if idx == 0 else 1),
+                          '\tsnps,reset-active-low;',
+                          '\tsnps,reset-delays-us = <0 20000 100000>;']
+              if HAS_SPEED:
+                  out += ['\tassigned-clocks = <&cru SCLK_GMAC%d_RX_TX>, <&cru SCLK_GMAC%d>;' % (idx, idx),
+                          '\tassigned-clock-parents = <&cru SCLK_GMAC%d_RGMII_SPEED>;' % idx,
+                          '\tassigned-clock-rates = <0>, <125000000>;']
+              out += ['\tpinctrl-names = "default";',
+                      '\tpinctrl-0 = <%s>;' % pins,
+                      '\ttx_delay = <0x%02x>;' % tx,
+                      '\trx_delay = <0x%02x>;' % rx]
+              if handle:
+                  out.append('\tphy-handle = <&rgmii_phy%d>;' % idx)
+              out += ['\tstatus = "okay";', '};']
+              return '\n'.join(out)
 
-          def drop_phy_handle(t):
-              return '\n'.join(l for l in t.split('\n') if 'phy-handle' not in l)
+          def mdio_text(idx, addr):
+              return ('&mdio%d {\n'
+                      '\trgmii_phy%d: ethernet-phy@%d {\n'
+                      '\t\tcompatible = "ethernet-phy-ieee802.3-c22";\n'
+                      '\t\treg = <0x%x>;\n'
+                      '\t};\n'
+                      '};') % (idx, idx, addr, addr)
 
-          def variant(mode, fix_addr, keep_reset, handle=True):
-              t = s.replace('phy-mode = "rgmii-id";', 'phy-mode = "%s";' % mode)
-              if fix_addr:
-                  t = set_eth1_addr(t, 1)
-              if not keep_reset:
-                  t = strip_phy_reset(t)
-              if not handle:
-                  t = drop_phy_handle(t)
+          def build(mode, d0, d1, a1, reset=True, handle=True):
+              t = s
+              for idx, pair in ((0, d0), (1, d1)):
+                  t = block_edit(t, '&gmac%d {' % idx,
+                                 lambda b, i=idx, p=pair: gmac_text(i, mode, p[0], p[1], reset, handle))
+              t = block_edit(t, '&mdio0 {', lambda b: mdio_text(0, 0))
+              t = block_edit(t, '&mdio1 {', lambda b: mdio_text(1, a1))
               return t
 
           targets = [
-              ('rk3568-atk-dlrk3568', variant('rgmii-id', 1, 1),               'rgmii-id',   '0/1', '默认：地址已修正 + rgmii-id + 复位脚（官网确认 PD3/PD1）'),
-              ('rk3568-atk-v0',       variant('rgmii-id', 0, 1),               'rgmii-id',   '0/0', 'v0 旧基线：PHY 地址 0/0，对照上一版固件'),
-              ('rk3568-atk-v1',       variant('rgmii', 1, 1),                  'rgmii',      '0/1', 'v1 地址已修 + rgmii（MAC 与 PHY 都不加延时）'),
-              ('rk3568-atk-v2',       variant('rgmii-rxid', 1, 1),             'rgmii-rxid', '0/1', 'v2 地址已修 + 只让 PHY 加 RX 延时'),
-              ('rk3568-atk-v3',       variant('rgmii-txid', 1, 1),             'rgmii-txid', '0/1', 'v3 地址已修 + 只让 PHY 加 TX 延时'),
-              ('rk3568-atk-v4',       variant('rgmii-id', 1, 0),               'rgmii-id',   '0/1', 'v4 地址已修 + 去掉 PHY 复位脚（兜底）'),
-              ('rk3568-atk-v5',       variant('rgmii-id', 1, 0, handle=False), 'rgmii-id',   '0/1', 'v5 地址已修 + 不写 phy-handle，让内核自己扫 MDIO'),
+              ('rk3568-atk-dlrk3568', build('rgmii', (0x3c, 0x2f), (0x4f, 0x26), 0), 'rgmii', (0, 0), '默认=官方 dts 原样（snps 复位 + rgmii + MAC 侧延时 + PHY 地址 0/0）'),
+              ('rk3568-atk-v0',       build('rgmii', (0x3c, 0x2f), (0x4f, 0x26), 1), 'rgmii', (0, 1), 'v0：ETH1 的 PHY 地址按原理图试 0x1'),
+              ('rk3568-atk-v1',       build('rgmii-id', (0x00, 0x00), (0x00, 0x00), 0), 'rgmii-id', (0, 0), 'v1：rgmii-id，MAC 侧不加延时（让 PHY 加）'),
+              ('rk3568-atk-v2',       build('rgmii-rxid', (0x3c, 0x00), (0x4f, 0x00), 0), 'rgmii-rxid', (0, 0), 'v2：MAC 只加 TX 延时，RX 交给 PHY'),
+              ('rk3568-atk-v3',       build('rgmii-txid', (0x00, 0x2f), (0x00, 0x26), 0), 'rgmii-txid', (0, 0), 'v3：MAC 只加 RX 延时，TX 交给 PHY'),
+              ('rk3568-atk-v4',       build('rgmii', (0x3c, 0x2f), (0x4f, 0x26), 0, reset=False), 'rgmii', (0, 0), 'v4：去掉 snps 复位（对照，验证复位是否必要）'),
+              ('rk3568-atk-v5',       build('rgmii', (0x3c, 0x2f), (0x4f, 0x26), 0, handle=False), 'rgmii', (0, 0), 'v5：不写 phy-handle，让内核在总线上自选'),
           ]
 
           def phy_addr_of(back, mac):
@@ -175,8 +205,7 @@ jobs:
               assert got == [mode], (name, got)
               a0 = phy_addr_of(back, 'fe2a0000')   # gmac0 = ETH0
               a1 = phy_addr_of(back, 'fe010000')   # gmac1 = ETH1
-              if addr == '0/1':
-                  assert (a0, a1) == (0, 1), (name, a0, a1)
+              assert (a0, a1) == addr, (name, a0, a1)
               print('OK %-22s %6d B  phy-mode=%-10s ETH0=0x%02x ETH1=0x%02x  %s'
                     % (name + '.dtb', os.path.getsize(dtb), ','.join(got),
                        a0, a1, note))
