@@ -172,9 +172,22 @@ jobs:
             exit 1
           fi
           echo "找到产物：$IMG"
+          ls -l "$IMG"
           mkdir -p dist
-          mv "$IMG" dist/
-          cd dist && ls -lh && sha256sum *.img.gz | tee sha256sums.txt
+          sudo mv "$IMG" dist/
+          sudo chown -R "$(id -u):$(id -g)" dist
+          cd dist
+          ls -l
+          BYTES=$(stat -c %s *.img.gz)
+          echo "SIZE_BYTES=$BYTES"
+          sha256sum *.img.gz | tee sha256sums.txt
+          if [ "$BYTES" -ge 2000000000 ]; then
+            echo "::warning::体积超过 Release 单文件 2GB 限制，自动分卷"
+            split -b 1900m -d -a 2 *.img.gz part-
+            rm -f *.img.gz
+            echo "# 合并方法：cat part-* > 原镜像.img.gz  然后按上面的 sha256 校验" >> sha256sums.txt
+          fi
+          ls -l
 
       - name: 发布到 Release（供 gh-proxy 加速下载）
         uses: softprops/action-gh-release@v2
@@ -187,18 +200,23 @@ jobs:
             板级：atk-rk3568（正点原子 ATK-DLRK3568 / ATK-CLRK3568F）
             国内下载加速：在下面附件链接前加 https://gh-proxy.com/
           files: |
-            dist/*.img.gz
-            dist/sha256sums.txt
+            dist/*
           make_latest: true
 
       - name: 输出下载地址
         run: |
           echo "## 下载（国内加速）" >> $GITHUB_STEP_SUMMARY
-          for f in dist/*.img.gz; do
+          for f in dist/*; do
+            case "$f" in *sha256sums.txt) continue;; esac
             n=$(basename "$f")
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "https://gh-proxy.com/https://github.com/${{ github.repository }}/releases/download/fnnas-atk-rk3568-${{ github.run_number }}/$n" >> $GITHUB_STEP_SUMMARY
           done
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "校验值：" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          cat dist/sha256sums.txt >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
 
       - name: 回传构建日志（诊断用，失败也执行）
         if: always()
@@ -212,8 +230,8 @@ jobs:
             echo "== date =="; date
             echo "== df -h / =="; df -h /
             echo "== ls fnnas/fnnas-arm64 =="; ls -lh fnnas/fnnas-arm64
-            echo "== dist =="; ls -lh dist
-            echo "== 任意 img.gz =="; find . -name '*.img.gz' -type f -exec ls -lh {} \;
+            echo "== dist =="; ls -l dist; du -sh dist 2>/dev/null
+            echo "== 任意 img.gz / 分卷 =="; find . -maxdepth 3 \( -name '*.img.gz' -o -name 'part-*' \) -type f -exec ls -l {} \;
             echo "== losetup -a =="; losetup -a
             echo "== renas 日志尾部 =="; tail -c 25000 /tmp/build.log
           } > /tmp/diag.txt 2>&1
