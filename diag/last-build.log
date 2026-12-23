@@ -1,23 +1,21 @@
 == run ==
-run #5  kernel=6.18.y  size=512/4096
+run #6  kernel=6.18.y  size=512/4096
 == date ==
-Wed Dec 23 06:40:38 UTC 2026
+Wed Dec 23 06:58:49 UTC 2026
 == df -h / ==
-Filesystem            Size  Used Avail Use% Mounted on
-/dev/mapper/cow-root  145G   33G  113G  23% /
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/root       145G   33G  112G  23% /
 == ls fnnas/fnnas-arm64 ==
 total 2.4G
--rw-r--r-- 1 runner runner 3.7G Dec 23 06:34 fnnas-official-arm64-image_rockchip_1253.img
+-rw-r--r-- 1 runner runner 3.7G Dec 23 06:55 fnnas-official-arm64-image_rockchip_1253.img
 == dist ==
-total 1806344
--rw-r--r-- 1 runner runner 1849687567 Dec 23 06:37 fnnas_rockchip_atk-rk3568_k6.18.18_2026.12.23.img.gz
--rw-r--r-- 1 runner runner        119 Dec 23 06:37 sha256sums.txt
+total 1806324
+-rw-r--r-- 1 runner runner 1849667081 Dec 23 06:57 fnnas_rockchip_atk-rk3568_k6.18.18_2026.12.23.img.gz
+-rw-r--r-- 1 runner runner        119 Dec 23 06:57 sha256sums.txt
 1.8G	dist
 == 任意 img.gz / 分卷 ==
--rw-r--r-- 1 runner runner 1849687567 Dec 23 06:37 ./dist/fnnas_rockchip_atk-rk3568_k6.18.18_2026.12.23.img.gz
+-rw-r--r-- 1 runner runner 1849667081 Dec 23 06:57 ./dist/fnnas_rockchip_atk-rk3568_k6.18.18_2026.12.23.img.gz
 == losetup -a ==
-/dev/loop1: []: (/var/lib/snapd/snaps/snapd_28332.snap)
-/dev/loop0: []: (/var/lib/snapd/snaps/core22_3129.snap)
 == renas 日志尾部 ==
 [[95m STEPS [0m] Welcome to the FnNAS image builder!
 [[94m INFO [0m] Server running on Ubuntu: [ Release: noble / Host: x86_64 ] 
@@ -43,8 +41,8 @@ total 1806344
 [[94m INFO [0m] Kernel Repo: [ ophub/fnnas ], Kernel from: [ rockchip/all ] 
 
 [[94m INFO [0m] Server space usage before building: 
-Filesystem           Type  Size  Used Avail Use% Mounted on
-/dev/mapper/cow-root ext4  145G   31G  114G  22% / 
+Filesystem     Type  Size  Used Avail Use% Mounted on
+/dev/root      ext4  145G   31G  114G  22% / 
 
 [[95m STEPS [0m] Building FnNAS system images...
 (1.1) Building FnNAS [[92m atk-rk3568 - 6.18.18 [0m]. Remaining space: 113 GiB.
@@ -60,7 +58,7 @@ atk debug root injected: root + atk password enabled
 (1.1) FnNAS built successfully. 
 
 [[95m STEPS [0m] Server space usage after building: 
-Filesystem           Type  Size  Used Avail Use% Mounted on
-/dev/mapper/cow-root ext4  145G   33G  113G  23% / 
+Filesystem     Type  Size  Used Avail Use% Mounted on
+/dev/root      ext4  145G   33G  112G  23% / 
 
 [[92m SUCCESS [0m] All processes completed successfully.
