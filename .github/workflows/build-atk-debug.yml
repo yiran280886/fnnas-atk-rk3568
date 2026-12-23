@@ -122,30 +122,44 @@ jobs:
           # ------------------------------------------------------------------
           CRUH = os.path.join(INC, 'dt-bindings/clock/rk3568-cru.h')
           CRU = io.open(CRUH, encoding='utf-8').read() if os.path.exists(CRUH) else ''
-          HAS_SPEED = ('SCLK_GMAC0_RGMII_SPEED' in CRU and 'SCLK_GMAC1_RGMII_SPEED' in CRU)
+          HAS_SPEED = all(k in CRU for k in ('SCLK_GMAC0_RGMII_SPEED', 'SCLK_GMAC1_RGMII_SPEED',
+                                             'CLK_MAC0_2TOP', 'CLK_MAC1_2TOP'))
 
+          # 以下文本逐字对齐正点原子官方板级 dts（rk3568-alientek.dtsi，kernel 6.1/6.6 同源）
           def gmac_text(idx, mode, tx, rx, reset, handle):
               if idx == 0:
-                  pins = ('gmac0_miim &gmac0_tx_bus2 &gmac0_rx_bus2 '
-                          '&gmac0_rgmii_clk &gmac0_rgmii_bus')
+                  pins = ('&gmac0_miim\n'
+                          '\t\t     &gmac0_tx_bus2\n'
+                          '\t\t     &gmac0_rx_bus2\n'
+                          '\t\t     &gmac0_rgmii_clk\n'
+                          '\t\t     &gmac0_rgmii_bus')
               else:
-                  pins = ('gmac1m1_miim &gmac1m1_tx_bus2 &gmac1m1_rx_bus2 '
-                          '&gmac1m1_rgmii_clk &gmac1m1_rgmii_bus')
+                  pins = ('&gmac1m1_miim\n'
+                          '\t\t     &gmac1m1_tx_bus2\n'
+                          '\t\t     &gmac1m1_rx_bus2\n'
+                          '\t\t     &gmac1m1_rgmii_clk\n'
+                          '\t\t     &gmac1m1_rgmii_bus')
               out = ['&gmac%d {' % idx,
                      '\tphy-mode = "%s";' % mode,
-                     '\tclock_in_out = "output";']
+                     '\tclock_in_out = "output";',
+                     '']
               if reset:
                   out += ['\tsnps,reset-gpio = <&gpio2 RK_PD%d GPIO_ACTIVE_LOW>;' % (3 if idx == 0 else 1),
                           '\tsnps,reset-active-low;',
-                          '\tsnps,reset-delays-us = <0 20000 100000>;']
+                          '\t/* Reset time is 20ms, 100ms for rtl8211f */',
+                          '\tsnps,reset-delays-us = <0 20000 100000>;',
+                          '']
               if HAS_SPEED:
                   out += ['\tassigned-clocks = <&cru SCLK_GMAC%d_RX_TX>, <&cru SCLK_GMAC%d>;' % (idx, idx),
-                          '\tassigned-clock-parents = <&cru SCLK_GMAC%d_RGMII_SPEED>;' % idx,
-                          '\tassigned-clock-rates = <0>, <125000000>;']
+                          '\tassigned-clock-parents = <&cru SCLK_GMAC%d_RGMII_SPEED>, <&cru CLK_MAC%d_2TOP>;' % (idx, idx),
+                          '\tassigned-clock-rates = <0>, <125000000>;',
+                          '']
               out += ['\tpinctrl-names = "default";',
-                      '\tpinctrl-0 = <&%s>;' % pins,
+                      '\tpinctrl-0 = <%s>;' % pins,
+                      '',
                       '\ttx_delay = <0x%02x>;' % tx,
-                      '\trx_delay = <0x%02x>;' % rx]
+                      '\trx_delay = <0x%02x>;' % rx,
+                      '']
               if handle:
                   out.append('\tphy-handle = <&rgmii_phy%d>;' % idx)
               out += ['\tstatus = "okay";', '};']
@@ -153,7 +167,7 @@ jobs:
 
           def mdio_text(idx, addr):
               return ('&mdio%d {\n'
-                      '\trgmii_phy%d: ethernet-phy@%d {\n'
+                      '\trgmii_phy%d: phy@%d {\n'
                       '\t\tcompatible = "ethernet-phy-ieee802.3-c22";\n'
                       '\t\treg = <0x%x>;\n'
                       '\t};\n'
